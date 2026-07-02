@@ -350,15 +350,26 @@ class SignalService:
             if bars is None or bars.empty:
                 continue
             bars = bars.sort_index()
-            if "open" in bars:
-                opens = bars["open"].dropna()
-                if not opens.empty:
-                    prices[tv_sym] = float(opens.iloc[-1])
-            elif "close" in bars:
+            # Only fill from a bar actually dated `target`. Right at market
+            # open the provider may not have published today's daily bar yet;
+            # falling back to the previous session's open would book fills at
+            # prices that were never obtainable.
+            day = bars[bars.index.normalize() == pd.Timestamp(target)]
+            if day.empty:
+                logger.warning(
+                    "no %s bar for %s (latest bar %s); skipping fill price",
+                    target,
+                    tv_sym,
+                    bars.index[-1].date(),
+                )
+                continue
+            row = day.iloc[-1]
+            price = row.get("open")
+            if price is None or pd.isna(price):
                 # Fallback to close if open not available
-                closes = bars["close"].dropna()
-                if not closes.empty:
-                    prices[tv_sym] = float(closes.iloc[-1])
+                price = row.get("close")
+            if price is not None and not pd.isna(price):
+                prices[tv_sym] = float(price)
 
         return prices
 

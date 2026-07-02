@@ -175,6 +175,35 @@ class TestMorningFills:
         assert len(reports) == 1
         assert reports[0].actions == []
 
+    def test_gap_stop_without_pending_orders_reports_updated_cash(self) -> None:
+        """Regression: a gap-stop sell on a no-pending morning must be
+        reflected in report.current_cash, not overwritten with stale cash."""
+        store = MagicMock()
+        signals = MagicMock()
+
+        pf = _make_portfolio(current_cash=1_000.0)
+        pos = _make_position(entry_price=3500.0, shares=10.0, peak_price=3600.0)
+        store.fetch_portfolios.return_value = [pf]
+        store.fetch_pending_orders.return_value = []
+        # _check_gap_stops sees the position; after the sell it is gone
+        store.fetch_positions.side_effect = [[pos], [], []]
+        # Open gaps through the 8% stop (3500 * 0.92 = 3220)
+        signals.fetch_open_prices.return_value = {"TCS": 3000.0}
+        signals.fetch_close_prices.return_value = {}
+
+        engine = PaperTradingEngine(store=store, signal_service=signals)
+        reports = engine.run_morning_fills()
+
+        assert len(reports) == 1
+        report = reports[0]
+        sells = [a for a in report.actions if a.side == "sell"]
+        assert len(sells) == 1
+        assert sells[0].reason == "stop"
+        # Proceeds = 3000 * (1 - 10bps) * 10 shares = 29_970
+        expected_cash = 1_000.0 + 3000.0 * (1 - 10 / 10_000) * 10.0
+        assert report.current_cash == pytest.approx(expected_cash)
+        store.update_portfolio_cash.assert_called_once_with(1, expected_cash)
+
 
 class TestMetrics:
     def test_compute_metrics(self) -> None:

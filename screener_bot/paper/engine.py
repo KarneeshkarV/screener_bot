@@ -211,9 +211,10 @@ class PaperTradingEngine:
         pending = self._store.fetch_pending_orders(portfolio_id)
 
         if not pending:
+            # _make_report seeded current_cash; _check_gap_stops updates it
+            # when a gap-stop sell frees cash, so don't overwrite it here.
             self._check_gap_stops(pf, report)
             self._update_peaks(pf)
-            report.current_cash = pf["current_cash"]
             report.open_count = len(self._store.fetch_positions(portfolio_id))
             return
 
