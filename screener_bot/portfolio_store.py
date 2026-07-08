@@ -220,6 +220,13 @@ class PortfolioRepo:
         finally:
             client.close()
 
+    def list(self) -> list[dict[str, Any]]:
+        client = self._client()
+        try:
+            return fetch_portfolio(client)
+        finally:
+            client.close()
+
     def remove(self, symbol: str) -> int:
         client = self._client()
         try:
