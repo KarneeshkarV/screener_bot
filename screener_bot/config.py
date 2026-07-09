@@ -6,13 +6,17 @@ from pathlib import Path
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from . import portfolio_store
 
 
 Market = Literal["india", "us"]
+
+# In-process screen kinds run directly against the ``screener`` library instead
+# of shelling out to the CLI. ``None`` keeps the legacy subprocess+CSV path.
+ScreenerKind = Literal["screen", "garp", "promoter_buys"]
 
 
 class TelegramConfig(BaseModel):
@@ -62,7 +66,24 @@ class TechnicalSnapshotConfig(BaseModel):
 
 class ScreenerCommandConfig(BaseModel):
     label: str
-    command: list[str]
+    # When ``kind`` is set the screen runs in-process via the screener library
+    # and ``command`` is ignored; otherwise ``command`` is executed as a
+    # subprocess and its CSV stdout parsed (legacy fallback path).
+    command: list[str] = Field(default_factory=list)
+    kind: ScreenerKind | None = None
+    market: Market | None = None
+    # ``screen`` criteria (e.g. ["ema"]); ignored by other kinds.
+    criteria: list[str] = Field(default_factory=list)
+    limit: int = 30
+    # ``garp``/``promoter_buys`` universe size fetched before enrichment.
+    universe_size: int = 200
+    workers: int = 8
+    cache_ttl: str = "15m"
+    # ``promoter_buys`` tuning.
+    min_change_pct: float = 0.0
+    min_yf_net_pct: float | None = None
+    require_both: bool = False
+    min_market_cap: float | None = None
 
     @field_validator("label")
     @classmethod
@@ -72,12 +93,23 @@ class ScreenerCommandConfig(BaseModel):
             raise ValueError("must not be empty")
         return value
 
-    @field_validator("command")
+    @field_validator("limit", "universe_size", "workers")
     @classmethod
-    def command_not_empty(cls, value: list[str]) -> list[str]:
-        if not value:
-            raise ValueError("must contain at least one argument")
+    def positive_counts(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("must be positive")
         return value
+
+    @model_validator(mode="after")
+    def _validate_spec(self) -> ScreenerCommandConfig:
+        if self.kind is None:
+            if not self.command:
+                raise ValueError(
+                    "command must contain at least one argument when kind is unset"
+                )
+        elif self.market is None:
+            raise ValueError("market is required when kind is set")
+        return self
 
 
 class ScheduledScreenerConfig(BaseModel):
@@ -226,83 +258,50 @@ DEFAULT_SCHEDULED_SCREENER = ScheduledScreenerConfig(
     commands=[
         ScreenerCommandConfig(
             label="India EMA",
-            command=[
-                "uv",
-                "run",
-                "screener",
-                "screen",
-                "-m",
-                "india",
-                "-c",
-                "ema",
-                "-n",
-                "30",
-                "--csv",
-            ],
+            kind="screen",
+            market="india",
+            criteria=["ema"],
+            limit=30,
         ),
         ScreenerCommandConfig(
             label="US EMA",
-            command=[
-                "uv",
-                "run",
-                "screener",
-                "screen",
-                "-m",
-                "us",
-                "-c",
-                "ema",
-                "-n",
-                "30",
-                "--csv",
-            ],
+            kind="screen",
+            market="us",
+            criteria=["ema"],
+            limit=30,
         ),
         ScreenerCommandConfig(
             label="India GARP",
-            command=[
-                "uv",
-                "run",
-                "screener",
-                "garp",
-                "-m",
-                "india",
-                "-n",
-                "30",
-                "--csv",
-            ],
+            kind="garp",
+            market="india",
+            limit=30,
+            universe_size=200,
+            workers=8,
         ),
         ScreenerCommandConfig(
             label="US GARP",
-            command=["uv", "run", "screener", "garp", "-m", "us", "-n", "30", "--csv"],
+            kind="garp",
+            market="us",
+            limit=30,
+            universe_size=200,
+            workers=8,
         ),
         ScreenerCommandConfig(
             label="India Promoter Holding Change",
-            command=[
-                "uv",
-                "run",
-                "screener",
-                "promoter-buys",
-                "-m",
-                "india",
-                "--min-change",
-                "0",
-                "-n",
-                "30",
-                "--csv",
-            ],
+            kind="promoter_buys",
+            market="india",
+            limit=30,
+            universe_size=200,
+            workers=10,
+            min_change_pct=0.0,
         ),
         ScreenerCommandConfig(
             label="US Insider Holding Change",
-            command=[
-                "uv",
-                "run",
-                "screener",
-                "promoter-buys",
-                "-m",
-                "us",
-                "-n",
-                "30",
-                "--csv",
-            ],
+            kind="promoter_buys",
+            market="us",
+            limit=30,
+            universe_size=200,
+            workers=10,
         ),
     ],
 )

@@ -11,28 +11,61 @@
 # IANA timezone used for scheduled job times and report timestamps.
 timezone: Asia/Kolkata
 
-# Scheduled screener subprocess runs (diffed against previous snapshots).
+# Scheduled screener runs (diffed against previous snapshots).
+#
+# Each command runs one of two ways:
+#   * kind set  -> runs IN-PROCESS via the screener library (structured rows,
+#                  no subprocess, no CSV parsing). Requires `market`.
+#                  kinds: screen | garp | promoter_buys
+#   * kind unset -> `command` (argv list) is executed as a subprocess and its
+#                   CSV stdout is parsed (legacy fallback for arbitrary CLIs).
+# In-process tuning knobs: criteria (screen), limit, universe_size, workers,
+# cache_ttl, and promoter_buys extras (min_change_pct, min_yf_net_pct,
+# require_both, min_market_cap).
 scheduled_screener:
   enabled: true
   times:                       # HH:MM local times to run the screener jobs
     - "16:00"
     - "02:30"
-  working_directory: "."       # cwd for the screener subprocess (must exist)
+  working_directory: "."       # cwd for any subprocess `command` (must exist)
   # chat_ids: []               # defaults to telegram.allowed_chat_ids
-  timeout_seconds: 300         # per-command timeout
+  timeout_seconds: 300         # per-command (soft) timeout
   commands:
     - label: India EMA
-      command: ["uv", "run", "screener", "screen", "-m", "india", "-c", "ema", "-n", "30", "--csv"]
+      kind: screen
+      market: india
+      criteria: ["ema"]
+      limit: 30
     - label: US EMA
-      command: ["uv", "run", "screener", "screen", "-m", "us", "-c", "ema", "-n", "30", "--csv"]
+      kind: screen
+      market: us
+      criteria: ["ema"]
+      limit: 30
     - label: India GARP
-      command: ["uv", "run", "screener", "garp", "-m", "india", "-n", "30", "--csv"]
+      kind: garp
+      market: india
+      limit: 30
+      universe_size: 200
+      workers: 8
     - label: US GARP
-      command: ["uv", "run", "screener", "garp", "-m", "us", "-n", "30", "--csv"]
+      kind: garp
+      market: us
+      limit: 30
+      universe_size: 200
+      workers: 8
     - label: India Promoter Holding Change
-      command: ["uv", "run", "screener", "promoter-buys", "-m", "india", "--min-change", "0", "-n", "30", "--csv"]
+      kind: promoter_buys
+      market: india
+      limit: 30
+      universe_size: 200
+      workers: 10
+      min_change_pct: 0.0
     - label: US Insider Holding Change
-      command: ["uv", "run", "screener", "promoter-buys", "-m", "us", "-n", "30", "--csv"]
+      kind: promoter_buys
+      market: us
+      limit: 30
+      universe_size: 200
+      workers: 10
 
 # Per-holding change alerts (hourly diff engine).
 alerts:

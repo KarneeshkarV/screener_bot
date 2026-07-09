@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
-from . import state_store
+from . import screener_runner, state_store
 from .config import BotConfig, ScreenerCommandConfig
 from .formatting import split_messages
 
@@ -31,6 +31,10 @@ class CommandResult:
     stdout: str
     stderr: str
     timed_out: bool = False
+    # Structured rows from an in-process run; None means "parse stdout as CSV"
+    # (the subprocess path). An in-process failure also leaves this None but is
+    # distinguished by ``config.kind`` being set.
+    rows: list[dict[str, str]] | None = None
 
 
 class ScheduledScreenerService:
@@ -77,6 +81,29 @@ class ScheduledScreenerService:
         return report
 
     async def _run_command(self, command: ScreenerCommandConfig) -> CommandResult:
+        if command.kind is not None:
+            return await self._run_in_process(command)
+        return await self._run_subprocess(command)
+
+    async def _run_in_process(self, command: ScreenerCommandConfig) -> CommandResult:
+        cfg = self.config.scheduled_screener
+        try:
+            rows = await asyncio.wait_for(
+                asyncio.to_thread(screener_runner.run, command),
+                timeout=cfg.timeout_seconds,
+            )
+        except asyncio.TimeoutError:
+            # The worker thread has no cancellation hook, so it may keep running
+            # in the background after we report the timeout — acceptable here.
+            return CommandResult(
+                command, None, "", "in-process screen timed out", timed_out=True
+            )
+        except Exception as exc:
+            # Isolate one screen's failure so the rest of the run continues.
+            return CommandResult(command, None, "", str(exc))
+        return CommandResult(command, 0, "", "", rows=rows)
+
+    async def _run_subprocess(self, command: ScreenerCommandConfig) -> CommandResult:
         cfg = self.config.scheduled_screener
         configured_cwd = Path(cfg.working_directory)
         cwd = configured_cwd if configured_cwd.exists() else None
@@ -117,25 +144,17 @@ class ScheduledScreenerService:
         timestamp = self._now().strftime("%Y-%m-%d %H:%M")
         lines = [f"<b>Screener Job</b> <i>{escape(timestamp)}</i>"]
         for result in results:
-            status = "timed out" if result.timed_out else f"exit {result.returncode}"
-            if result.returncode == 0 and not result.timed_out:
-                status = "ok"
             lines.append("")
-            lines.append(f"<b>{escape(result.config.label)}</b> ({escape(status)})")
-            output = result.stdout.strip()
-            error = result.stderr.strip()
-            if output:
-                lines.extend(
-                    _format_output(result.config.label, output, show_all=show_all)
-                )
-            if error:
-                filtered_error = _filter_stderr(error, success=result.returncode == 0)
-                if filtered_error:
-                    lines.append(
-                        f"<i>stderr:</i>\n<pre>{escape(_truncate(filtered_error))}</pre>"
-                    )
-            if not output and not error:
-                lines.append("<i>No output.</i>")
+            lines.append(
+                f"<b>{escape(result.config.label)}</b> ({escape(_status(result))})"
+            )
+            rows = _result_rows(result)
+            if _succeeded(result) and rows:
+                lines.extend(_format_rows(result.config, rows, show_all=show_all))
+            elif result.config.kind is not None:
+                lines.extend(_in_process_note(result))
+            else:
+                lines.extend(_subprocess_body(result, show_all=show_all))
         return "\n".join(lines)
 
     def _format_delta_report(
@@ -146,16 +165,13 @@ class ScheduledScreenerService:
         changed = False
 
         for result in results:
-            status = "timed out" if result.timed_out else f"exit {result.returncode}"
-            if result.returncode == 0 and not result.timed_out:
-                status = "ok"
             lines.append("")
-            lines.append(f"<b>{escape(result.config.label)}</b> ({escape(status)})")
+            lines.append(
+                f"<b>{escape(result.config.label)}</b> ({escape(_status(result))})"
+            )
 
-            output = result.stdout.strip()
-            error = result.stderr.strip()
-            rows = _parse_csv_rows(output) if output else []
-            if result.returncode == 0 and not result.timed_out and rows:
+            rows = _result_rows(result)
+            if _succeeded(result) and rows:
                 current = sorted(
                     {
                         identity
@@ -175,21 +191,11 @@ class ScheduledScreenerService:
                 lines.extend(_format_delta_rows(added, removed))
                 snapshots[result.config.label] = current
                 changed = True
+            elif result.config.kind is not None:
+                # A failed in-process run must not touch the snapshot baseline.
+                lines.extend(_in_process_note(result))
             else:
-                if output:
-                    lines.extend(
-                        _format_output(result.config.label, output, show_all=False)
-                    )
-                if error:
-                    filtered_error = _filter_stderr(
-                        error, success=result.returncode == 0
-                    )
-                    if filtered_error:
-                        lines.append(
-                            f"<i>stderr:</i>\n<pre>{escape(_truncate(filtered_error))}</pre>"
-                        )
-                if not output and not error:
-                    lines.append("<i>No output.</i>")
+                lines.extend(_subprocess_body(result, show_all=False))
 
         return "\n".join(lines), changed
 
@@ -266,6 +272,71 @@ def _matching_commands(
         for command in commands
         if all(term in command.label.lower() for term in terms)
     ]
+
+
+def _succeeded(result: CommandResult) -> bool:
+    return result.returncode == 0 and not result.timed_out
+
+
+def _status(result: CommandResult) -> str:
+    if result.timed_out:
+        return "timed out"
+    if result.returncode == 0:
+        return "ok"
+    # In-process failures carry no exit code; surface a plain label instead.
+    if result.config.kind is not None:
+        return "error"
+    return f"exit {result.returncode}"
+
+
+def _result_rows(result: CommandResult) -> list[dict[str, str]]:
+    if result.rows is not None:
+        return result.rows
+    output = result.stdout.strip()
+    return _parse_csv_rows(output) if output else []
+
+
+def _in_process_note(result: CommandResult) -> list[str]:
+    if _succeeded(result):
+        return ["<i>No rows returned (upstream data fetch may have failed).</i>"]
+    note = result.stderr.strip() or ("timed out" if result.timed_out else "run failed")
+    return [f"<i>{escape(_truncate(note))}</i>"]
+
+
+def _subprocess_body(result: CommandResult, show_all: bool) -> list[str]:
+    lines: list[str] = []
+    output = result.stdout.strip()
+    error = result.stderr.strip()
+    if output:
+        lines.extend(_format_output(result.config.label, output, show_all=show_all))
+    if error:
+        filtered_error = _filter_stderr(error, success=_succeeded(result))
+        if filtered_error:
+            lines.append(
+                f"<i>stderr:</i>\n<pre>{escape(_truncate(filtered_error))}</pre>"
+            )
+    if not output and not error:
+        lines.append("<i>No output.</i>")
+    return lines
+
+
+def _format_rows(
+    config: ScreenerCommandConfig, rows: list[dict[str, str]], show_all: bool = False
+) -> list[str]:
+    """Format non-empty rows, selecting the table by ``kind`` then label."""
+    limit = len(rows) if show_all else None
+    kind = config.kind
+    label = config.label.lower()
+    if kind == "screen" or (kind is None and "ema" in label):
+        return _format_ema_rows(rows, limit=limit or 12)
+    if kind == "garp":
+        return _format_garp_rows(rows, limit=limit or 10)
+    if kind == "promoter_buys" or (
+        kind is None
+        and ("holding" in label or "insider" in label or "promoter" in label)
+    ):
+        return _format_holding_rows(rows, limit=limit or 10)
+    return _format_generic_rows(rows, limit=limit or 10)
 
 
 def _format_output(label: str, output: str, show_all: bool = False) -> list[str]:
@@ -345,6 +416,19 @@ def _format_ema_rows(rows: list[dict[str, str]], limit: int = 12) -> list[str]:
         change = _fmt_pct(row.get("change"))
         score = _fmt_float(row.get("setup_score"), 1)
         lines.append(f"{symbol:<12} {close:>8} {change:>7} {score:>7}")
+    lines.append("</pre>")
+    lines.extend(_extra_count(rows, limit))
+    return lines
+
+
+def _format_garp_rows(rows: list[dict[str, str]], limit: int = 10) -> list[str]:
+    lines = ["<pre>Symbol         PEG   EPSg%   Score"]
+    for row in rows[:limit]:
+        symbol = _clip(row.get("name") or "-", 12)
+        peg = _fmt_float(row.get("peg"), 2)
+        eps_growth = _fmt_float(row.get("eps_growth_5y"), 1)
+        score = _fmt_float(row.get("garp_score"), 1)
+        lines.append(f"{symbol:<12} {peg:>5} {eps_growth:>7} {score:>7}")
     lines.append("</pre>")
     lines.extend(_extra_count(rows, limit))
     return lines

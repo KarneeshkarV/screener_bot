@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import sys
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -23,6 +24,7 @@ from screener_bot.scheduled_screener import (
     _fmt_signed,
     _format_delta_rows,
     _format_output,
+    _format_rows,
     _matching_commands,
     _parse_csv_rows,
     _row_identity,
@@ -530,3 +532,143 @@ def test_turso_client_errors_never_crash_a_screener_run(tmp_path, monkeypatch) -
     assert "Removed:</b> AAA" in report
     # State still persisted locally despite Turso being down.
     assert json.loads(path.read_text()) == {"India EMA": ["BBB"]}
+
+
+# --- in-process (library) screens ------------------------------------------
+
+
+def _screen_cmd(label: str = "India EMA", market: str = "india") -> dict:
+    return {"label": label, "kind": "screen", "market": market, "criteria": ["ema"]}
+
+
+def _isolate_local_only(monkeypatch) -> None:
+    # Keep snapshot I/O entirely on the local file (no Turso) for these tests.
+    monkeypatch.setattr(scheduled_module.state_store, "load", lambda key: None)
+    monkeypatch.setattr(scheduled_module.state_store, "save", lambda key, value: None)
+
+
+def test_format_rows_selects_by_kind() -> None:
+    garp_cfg = ScreenerCommandConfig(label="India GARP", kind="garp", market="india")
+    rows = [{"name": "AAA", "peg": "1.2", "eps_growth_5y": "18", "garp_score": "77"}]
+    out = _format_rows(garp_cfg, rows)
+    assert out[0].startswith("<pre>Symbol")
+    assert "PEG" in out[0]
+    assert any("AAA" in line for line in out)
+
+
+def test_in_process_success_delta(tmp_path, monkeypatch) -> None:
+    _isolate_local_only(monkeypatch)
+
+    def fake_run(command):
+        assert command.kind == "screen"
+        return [
+            {"name": "AAA", "close": "10", "change": "1.2", "setup_score": "80"},
+            {"name": "BBB", "close": "20", "change": "0.5", "setup_score": "70"},
+        ]
+
+    monkeypatch.setattr(scheduled_module.screener_runner, "run", fake_run)
+    config = _cfg(commands=[_screen_cmd()])
+    service = ScheduledScreenerService(config, tmp_path / "s.json")
+    report = run(service.run())
+
+    assert "(ok)" in report
+    assert "Added:" in report
+    assert "AAA" in report and "BBB" in report
+    # First in-process run seeds the snapshot baseline.
+    assert json.loads((tmp_path / "s.json").read_text()) == {
+        "India EMA": ["AAA", "BBB"]
+    }
+
+
+def test_in_process_delta_between_runs(tmp_path, monkeypatch) -> None:
+    _isolate_local_only(monkeypatch)
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({"India EMA": ["AAA", "BBB"]}))
+    monkeypatch.setattr(
+        scheduled_module.screener_runner,
+        "run",
+        lambda command: [{"name": "BBB"}, {"name": "CCC"}],
+    )
+    config = _cfg(commands=[_screen_cmd()])
+    report = run(ScheduledScreenerService(config, path).run())
+
+    assert "Added:</b> CCC" in report
+    assert "Removed:</b> AAA" in report
+    assert json.loads(path.read_text()) == {"India EMA": ["BBB", "CCC"]}
+
+
+def test_in_process_failure_isolated_and_preserves_baseline(
+    tmp_path, monkeypatch
+) -> None:
+    _isolate_local_only(monkeypatch)
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({"India GARP": ["OLD"]}))
+
+    def fake_run(command):
+        if command.kind == "garp":
+            raise RuntimeError("network down")
+        return [{"name": "AAA"}]
+
+    monkeypatch.setattr(scheduled_module.screener_runner, "run", fake_run)
+    config = _cfg(
+        commands=[
+            _screen_cmd(),
+            {"label": "India GARP", "kind": "garp", "market": "india"},
+        ]
+    )
+    report = run(ScheduledScreenerService(config, path).run())
+
+    assert "(error)" in report
+    assert "network down" in report
+    assert "Added:</b> AAA" in report
+    # The good screen persisted; the failed one kept its previous baseline.
+    assert json.loads(path.read_text()) == {
+        "India EMA": ["AAA"],
+        "India GARP": ["OLD"],
+    }
+
+
+def test_in_process_empty_rows_note(tmp_path, monkeypatch) -> None:
+    _isolate_local_only(monkeypatch)
+    monkeypatch.setattr(scheduled_module.screener_runner, "run", lambda command: [])
+    config = _cfg(commands=[_screen_cmd()])
+    report = run(ScheduledScreenerService(config, tmp_path / "s.json").run())
+    assert "No rows returned" in report
+
+
+def test_in_process_timeout(tmp_path, monkeypatch) -> None:
+    _isolate_local_only(monkeypatch)
+
+    def slow_run(command):
+        # Sleeps past the 1s soft timeout; the wait_for fires first. The thread
+        # finishes shortly after so the test stays offline and self-contained.
+        time.sleep(1.3)
+        return []
+
+    monkeypatch.setattr(scheduled_module.screener_runner, "run", slow_run)
+    config = _cfg(timeout_seconds=1, commands=[_screen_cmd(label="Slow")])
+    report = run(
+        ScheduledScreenerService(config, tmp_path / "s.json").run(full_list=True)
+    )
+    assert "timed out" in report
+
+
+def test_argv_command_still_uses_subprocess(tmp_path, monkeypatch) -> None:
+    _isolate_local_only(monkeypatch)
+
+    def boom(command):  # pragma: no cover - must never be called
+        raise AssertionError("in-process runner used for an argv-only command")
+
+    monkeypatch.setattr(scheduled_module.screener_runner, "run", boom)
+    config = _cfg(
+        commands=[
+            {
+                "label": "India EMA",
+                "command": _py(
+                    "print('name,close,change,setup_score');print('ZZZ,1,1,1')"
+                ),
+            }
+        ]
+    )
+    report = run(ScheduledScreenerService(config, tmp_path / "s.json").run())
+    assert "Added:</b> ZZZ" in report
