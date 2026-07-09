@@ -2245,7 +2245,7 @@ wheels = [
 [[package]]
 name = "screener"
 version = "0.1.0"
-source = { git = "https://github.com/KarneeshkarV/screener.git#90a9ef82695b07dc94205566e1e242970e962d00" }
+source = { git = "https://github.com/KarneeshkarV/screener.git#5d1101d4a1eb027e4577b8c73d46505b43afc64d" }
 dependencies = [
     { name = "click" },
     { name = "jugaad-data" },
