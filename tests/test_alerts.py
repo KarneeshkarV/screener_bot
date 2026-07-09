@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 
 from screener_bot import alerts as alerts_module
@@ -351,3 +352,101 @@ def test_save_state_oserror_is_swallowed(tmp_path) -> None:
         state_path=path,
     )
     assert service.evaluate() is None  # persistence failure must not raise
+
+
+def test_load_state_prefers_turso_over_local_file(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "state.json"
+    # Local file says exit is already triggered; Turso baseline says it is not.
+    path.write_text(json.dumps({"AAPL": {"exit": True, "entry": True}}))
+    baseline = AlertService(
+        _config(),
+        _StubTechnical([_status(close=100.0, exit_matched=False)]),
+        state_path=tmp_path / "other.json",
+    )._compute_flags(_status(close=100.0, exit_matched=False))
+    monkeypatch.setattr(
+        alerts_module.state_store,
+        "load",
+        lambda key: json.dumps({"AAPL": baseline}),
+    )
+    saved: dict[str, str] = {}
+    monkeypatch.setattr(
+        alerts_module.state_store,
+        "save",
+        lambda key, value: saved.__setitem__(key, value),
+    )
+
+    report = AlertService(
+        _config(),
+        _StubTechnical([_status(close=100.0, exit_matched=True)]),
+        state_path=path,
+    ).evaluate()
+
+    # Diffed against the Turso baseline, not the stale local file.
+    assert report is not None
+    assert "Exit signal triggered" in report
+    assert alerts_module.STATE_KEY in saved
+    assert json.loads(saved[alerts_module.STATE_KEY])["AAPL"]["exit"] is True
+    # The local file mirror is refreshed too.
+    assert json.loads(path.read_text())["AAPL"]["exit"] is True
+
+
+def test_load_state_falls_back_to_file_when_turso_empty(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(alerts_module.state_store, "load", lambda key: None)
+    monkeypatch.setattr(alerts_module.state_store, "save", lambda key, value: None)
+    path = tmp_path / "state.json"
+    AlertService(
+        _config(),
+        _StubTechnical([_status(close=100.0, exit_matched=False)]),
+        state_path=path,
+    ).evaluate()
+    report = AlertService(
+        _config(),
+        _StubTechnical([_status(close=100.0, exit_matched=True)]),
+        state_path=path,
+    ).evaluate()
+    assert report is not None
+    assert "Exit signal triggered" in report
+
+
+def test_load_state_falls_back_when_turso_blob_is_invalid_json(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(alerts_module.state_store, "load", lambda key: "not json{")
+    monkeypatch.setattr(alerts_module.state_store, "save", lambda key, value: None)
+    path = tmp_path / "state.json"
+    AlertService(
+        _config(),
+        _StubTechnical([_status(close=100.0, exit_matched=False)]),
+        state_path=path,
+    ).evaluate()
+    report = AlertService(
+        _config(),
+        _StubTechnical([_status(close=100.0, exit_matched=True)]),
+        state_path=path,
+    ).evaluate()
+    assert report is not None
+    assert "Exit signal triggered" in report
+
+
+def test_turso_client_errors_never_crash_an_alert_run(tmp_path, monkeypatch) -> None:
+    class _Broken:
+        def execute(self, stmt, args=None):
+            raise RuntimeError("turso down")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(alerts_module.state_store, "connect", lambda: _Broken())
+    path = tmp_path / "state.json"
+    AlertService(
+        _config(),
+        _StubTechnical([_status(close=100.0, exit_matched=False)]),
+        state_path=path,
+    ).evaluate()
+    report = AlertService(
+        _config(),
+        _StubTechnical([_status(close=100.0, exit_matched=True)]),
+        state_path=path,
+    ).evaluate()
+    assert report is not None
+    assert "Exit signal triggered" in report

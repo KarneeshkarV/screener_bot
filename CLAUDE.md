@@ -26,13 +26,14 @@ The bot is a `python-telegram-bot` (v21+) polling bot that wraps a sibling `scre
 
 **Configuration** (`config.py`):
 - `EnvSettings` (pydantic-settings): reads `.env` for `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_CHAT_IDS`, `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `LOG_LEVEL`.
-- `BotConfig` (pydantic): portfolio items, rulesets, scheduled screener times, alert thresholds, timezone. All defaults live as constants (`DEFAULT_*`) at the bottom of `config.py`; there is no `config/bot.yaml` in the current implementation.
-- Portfolio items are fetched at startup from Turso/libSQL via `portfolio_store.py` (table `bot_portfolio`). No YAML file is used.
+- `BotConfig` (pydantic): portfolio items, rulesets, scheduled screener times, alert thresholds, timezone. Defaults live as constants (`DEFAULT_*`) at the bottom of `config.py`; an optional `config/bot.yaml` (see `config/bot.yaml.example`) overrides timezone, scheduled_screener, alerts, rulesets, and technical_snapshot — omitted keys keep their defaults, and validation errors fail fast at startup.
+- Portfolio items are fetched at startup from Turso/libSQL via `portfolio_store.py` (table `bot_portfolio`); Telegram settings come from `.env`. Neither is read from YAML.
 
 **Services** (all injected into `build_application`):
 - `TechnicalService` (`technical.py`): fetches ~370 days of OHLCV from yfinance via the `screener` package, evaluates Pine-like expressions (RSI, EMA, ATR, etc.). Uses `CachedPriceFetcher` (30-min TTL) to avoid redundant fetches across `/check_portfolio`, `/stock`, and the hourly alert job.
-- `AlertService` (`alerts.py`): diff-based alert engine. On each run it computes boolean flags per holding (entry/exit signal, 52w high/low, volume spike), diffs against `~/.screener_bot/alert_state.json`, and only reports what changed. First run is always a silent baseline.
-- `ScheduledScreenerService` (`scheduled_screener.py`): spawns the external `screener` CLI as subprocesses, parses CSV output, diffs symbol lists against `~/.screener_bot/screener_snapshots.json` to report added/removed entries.
+- `AlertService` (`alerts.py`): diff-based alert engine. On each run it computes boolean flags per holding (entry/exit signal, 52w high/low, volume spike), diffs against the previous baseline, and only reports what changed. First run is always a silent baseline.
+- `ScheduledScreenerService` (`scheduled_screener.py`): spawns the external `screener` CLI as subprocesses, parses CSV output, diffs symbol lists against the previous snapshot to report added/removed entries.
+- Diff-state persistence: both services store their baselines in the Turso `bot_state` key-value table via `state_store.py` when Turso is configured (loads prefer Turso, saves mirror to both), falling back transparently to the local JSON files `~/.screener_bot/alert_state.json` / `screener_snapshots.json`. Turso errors never crash a run.
 - `OwnershipService` (`ownership.py`): per-holding ownership/promoter data.
 
 **Scheduled jobs** (registered in `bot.py::_post_init`):

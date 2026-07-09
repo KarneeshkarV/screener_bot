@@ -1,0 +1,66 @@
+# Optional bot configuration overrides.
+#
+# Copy this file to `config/bot.yaml` to override the built-in DEFAULT_*
+# values in screener_bot/config.py. The file is entirely optional: when it is
+# absent the bot runs on the defaults documented below. Any section you omit
+# keeps its default; within a section, omitted keys fall back to the default.
+#
+# NOTE: portfolio holdings come from Turso (table `bot_portfolio`) and Telegram
+# settings come from `.env` — neither is read from this file.
+
+# IANA timezone used for scheduled job times and report timestamps.
+timezone: Asia/Kolkata
+
+# Scheduled screener subprocess runs (diffed against previous snapshots).
+scheduled_screener:
+  enabled: true
+  times:                       # HH:MM local times to run the screener jobs
+    - "16:00"
+    - "02:30"
+  working_directory: "."       # cwd for the screener subprocess (must exist)
+  # chat_ids: []               # defaults to telegram.allowed_chat_ids
+  timeout_seconds: 300         # per-command timeout
+  commands:
+    - label: India EMA
+      command: ["uv", "run", "screener", "screen", "-m", "india", "-c", "ema", "-n", "30", "--csv"]
+    - label: US EMA
+      command: ["uv", "run", "screener", "screen", "-m", "us", "-c", "ema", "-n", "30", "--csv"]
+    - label: India GARP
+      command: ["uv", "run", "screener", "garp", "-m", "india", "-n", "30", "--csv"]
+    - label: US GARP
+      command: ["uv", "run", "screener", "garp", "-m", "us", "-n", "30", "--csv"]
+    - label: India Promoter Holding Change
+      command: ["uv", "run", "screener", "promoter-buys", "-m", "india", "--min-change", "0", "-n", "30", "--csv"]
+    - label: US Insider Holding Change
+      command: ["uv", "run", "screener", "promoter-buys", "-m", "us", "-n", "30", "--csv"]
+
+# Per-holding change alerts (hourly diff engine).
+alerts:
+  enabled: true
+  interval_minutes: 60         # how often the alert check runs
+  near_high_pct: 15.0          # flag when within this % of the 52-week high
+  near_stop_pct: 3.0           # flag when within this % above the stop-loss
+  volume_spike_multiple: 2.0   # flag when volume >= N x the 20-day average
+  # chat_ids: []               # defaults to telegram.allowed_chat_ids
+
+# Named entry/exit rule groups referenced by portfolio items.
+rulesets:
+  swing_momentum:
+    entry:
+      all:
+        - expression: "rsi(close, 14) > 55"
+        - expression: "close > ema(close, 20)"
+    exit:
+      any:
+        - expression: "rsi(close, 14) < 45"
+        - expression: "close < ema(close, 20)"
+
+# Expressions shown in the per-holding technical snapshot.
+technical_snapshot:
+  expressions:
+    - label: RSI 14
+      expression: "rsi(close, 14)"
+    - label: Above EMA20
+      expression: "close > ema(close, 20)"
+    - label: Above EMA50
+      expression: "close > ema(close, 50)"

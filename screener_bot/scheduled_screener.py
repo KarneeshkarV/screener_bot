@@ -15,10 +15,13 @@ from zoneinfo import ZoneInfo
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
+from . import state_store
 from .config import BotConfig, ScreenerCommandConfig
 from .formatting import split_messages
 
 logger = logging.getLogger(__name__)
+
+SNAPSHOT_KEY = "screener_snapshots"
 
 
 @dataclass
@@ -66,7 +69,12 @@ class ScheduledScreenerService:
             results.append(await self._run_command(command))
         if full_list:
             return self._format_report(results, show_all=True)
-        return self._format_delta_report(results)
+        # Snapshot I/O may hit Turso, so keep it off the event loop.
+        snapshots = await asyncio.to_thread(self._load_snapshots)
+        report, changed = self._format_delta_report(results, snapshots)
+        if changed:
+            await asyncio.to_thread(self._save_snapshots, snapshots)
+        return report
 
     async def _run_command(self, command: ScreenerCommandConfig) -> CommandResult:
         cfg = self.config.scheduled_screener
@@ -130,10 +138,11 @@ class ScheduledScreenerService:
                 lines.append("<i>No output.</i>")
         return "\n".join(lines)
 
-    def _format_delta_report(self, results: list[CommandResult]) -> str:
+    def _format_delta_report(
+        self, results: list[CommandResult], snapshots: dict[str, list[str]]
+    ) -> tuple[str, bool]:
         timestamp = self._now().strftime("%Y-%m-%d %H:%M")
         lines = [f"<b>Screener Changes</b> <i>{escape(timestamp)}</i>"]
-        snapshots = self._load_snapshots()
         changed = False
 
         for result in results:
@@ -182,19 +191,34 @@ class ScheduledScreenerService:
                 if not output and not error:
                     lines.append("<i>No output.</i>")
 
-        if changed:
-            self._save_snapshots(snapshots)
-        return "\n".join(lines)
+        return "\n".join(lines), changed
 
     def _now(self) -> datetime:
         return datetime.now(ZoneInfo(self.config.timezone))
 
     def _load_snapshots(self) -> dict[str, list[str]]:
+        # Prefer Turso; fall back to the local file when it is unconfigured,
+        # empty, or unreadable (which also migrates existing local snapshots).
+        raw = state_store.load(SNAPSHOT_KEY)
+        if raw is not None:
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                data = None
+            if data is not None:
+                return self._coerce_snapshots(data)
+        return self._read_snapshots_file()
+
+    def _read_snapshots_file(self) -> dict[str, list[str]]:
         try:
             with self.snapshot_path.open("r", encoding="utf-8") as fh:
                 raw = json.load(fh)
         except (FileNotFoundError, json.JSONDecodeError, OSError):
             return {}
+        return self._coerce_snapshots(raw)
+
+    @staticmethod
+    def _coerce_snapshots(raw: object) -> dict[str, list[str]]:
         if not isinstance(raw, dict):
             return {}
         snapshots: dict[str, list[str]] = {}
@@ -204,6 +228,11 @@ class ScheduledScreenerService:
         return snapshots
 
     def _save_snapshots(self, snapshots: dict[str, list[str]]) -> None:
+        self._write_snapshots_file(snapshots)
+        # Best-effort mirror to Turso so redeploys keep the snapshot history.
+        state_store.save(SNAPSHOT_KEY, json.dumps(snapshots, sort_keys=True))
+
+    def _write_snapshots_file(self, snapshots: dict[str, list[str]]) -> None:
         # Write to a temp file and atomically replace so a crash mid-write can
         # never leave a truncated/corrupt snapshot file behind.
         tmp_path = self.snapshot_path.with_name(self.snapshot_path.name + ".tmp")

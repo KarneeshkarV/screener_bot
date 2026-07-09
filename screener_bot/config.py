@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal, TypeVar
 
 from pathlib import Path
 
@@ -83,7 +83,7 @@ class ScreenerCommandConfig(BaseModel):
 class ScheduledScreenerConfig(BaseModel):
     enabled: bool = False
     times: list[str] = Field(default_factory=list)
-    working_directory: str = "/home/karneeshkar/Desktop/personal/screener"
+    working_directory: str = "."
     chat_ids: list[int] = Field(default_factory=list)
     timeout_seconds: int = 300
     commands: list[ScreenerCommandConfig] = Field(default_factory=list)
@@ -369,22 +369,69 @@ def load_paper_trading_config(
     return PaperTradingConfig(portfolios=portfolios)
 
 
-def load_config(settings: EnvSettings | None = None) -> BotConfig:
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+
+def _load_bot_yaml(yaml_path: Path) -> dict[str, Any]:
+    """Read optional YAML overrides; absence yields no overrides.
+
+    A malformed file (non-mapping top level, invalid YAML) raises so startup
+    fails fast rather than silently running with the wrong configuration.
+    """
+    if not yaml_path.exists():
+        return {}
+    raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{yaml_path} must contain a mapping at the top level")
+    return raw
+
+
+def _merge_model(default: _ModelT, override: object) -> _ModelT:
+    """Overlay YAML values onto a default model; omitted keys keep defaults."""
+    if not override:
+        return default
+    if not isinstance(override, dict):
+        raise ValueError(f"expected a mapping, got {type(override).__name__}")
+    data = default.model_dump()
+    data.update(override)
+    return type(default).model_validate(data)
+
+
+def _merge_rulesets(override: object) -> dict[str, Ruleset]:
+    merged = dict(DEFAULT_RULESETS)
+    if not override:
+        return merged
+    if not isinstance(override, dict):
+        raise ValueError(f"rulesets must be a mapping, got {type(override).__name__}")
+    for name, raw in override.items():
+        merged[str(name)] = Ruleset.model_validate(raw)
+    return merged
+
+
+def load_config(
+    settings: EnvSettings | None = None,
+    yaml_path: Path = Path("config/bot.yaml"),
+) -> BotConfig:
     load_dotenv()
     settings = settings or load_settings()
     portfolio = _fetch_portfolio_items()
     paper_trading = load_paper_trading_config()
+    overrides = _load_bot_yaml(yaml_path)
     return BotConfig(
-        timezone=DEFAULT_TIMEZONE,
+        timezone=overrides.get("timezone") or DEFAULT_TIMEZONE,
         telegram=TelegramConfig(
             allowed_chat_ids=settings.chat_ids(),
             admin_chat_id=settings.telegram_admin_chat_id,
         ),
         portfolio=portfolio,
-        rulesets=DEFAULT_RULESETS,
-        technical_snapshot=DEFAULT_TECHNICAL_SNAPSHOT,
-        scheduled_screener=DEFAULT_SCHEDULED_SCREENER,
-        alerts=DEFAULT_ALERTS,
+        rulesets=_merge_rulesets(overrides.get("rulesets")),
+        technical_snapshot=_merge_model(
+            DEFAULT_TECHNICAL_SNAPSHOT, overrides.get("technical_snapshot")
+        ),
+        scheduled_screener=_merge_model(
+            DEFAULT_SCHEDULED_SCREENER, overrides.get("scheduled_screener")
+        ),
+        alerts=_merge_model(DEFAULT_ALERTS, overrides.get("alerts")),
         paper_trading=paper_trading,
     )
 

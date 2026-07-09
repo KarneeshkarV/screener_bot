@@ -10,8 +10,11 @@ uv sync
 cp .env.example .env
 ```
 
-Edit `.env` with `TELEGRAM_BOT_TOKEN` and update `config/bot.yaml` with your
-Telegram chat ID and holdings.
+Edit `.env` with `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_CHAT_IDS`, and the
+Turso credentials; holdings live in the Turso `bot_portfolio` table. To
+override the built-in defaults (screener commands, alert thresholds, schedule
+times, rulesets), copy `config/bot.yaml.example` to `config/bot.yaml` and edit
+it — the file is optional and any omitted key keeps its default.
 
 Run locally:
 
@@ -45,8 +48,9 @@ check:
 - a volume spike above `volume_spike_multiple`× the 20-day average.
 
 The first run records a silent baseline, and data gaps never produce spurious
-alerts. State is persisted to `~/.screener_bot/alert_state.json`. Configure it
-under `alerts:` in `config/bot.yaml`:
+alerts. State is persisted to the Turso `bot_state` table when Turso is
+configured (so it survives redeploys), with `~/.screener_bot/alert_state.json`
+as a local fallback/mirror. Configure it under `alerts:` in `config/bot.yaml`:
 
 ```yaml
 alerts:

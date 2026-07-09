@@ -443,3 +443,90 @@ def test_send_screener_report_logs_send_failures(tmp_path, caplog) -> None:
         "failed to send screener report message" in record.getMessage()
         for record in caplog.records
     )
+
+
+# --- service: Turso-backed snapshots ----------------------------------------
+
+
+_EMA_CSV_CMD = {
+    "label": "India EMA",
+    "command": _py("print('name,close,change,setup_score');print('BBB,1,1,1')"),
+}
+
+
+def test_delta_report_prefers_turso_snapshots(tmp_path, monkeypatch) -> None:
+    # Local file has no history for the label; Turso does — so BBB is diffed
+    # against the Turso snapshot instead of being reported as a first run.
+    path = tmp_path / "s.json"
+    path.write_text("{}")
+    monkeypatch.setattr(
+        scheduled_module.state_store,
+        "load",
+        lambda key: json.dumps({"India EMA": ["AAA"]}),
+    )
+    saved: dict[str, str] = {}
+    monkeypatch.setattr(
+        scheduled_module.state_store,
+        "save",
+        lambda key, value: saved.__setitem__(key, value),
+    )
+
+    config = _cfg(commands=[_EMA_CSV_CMD])
+    report = run(ScheduledScreenerService(config, path).run())
+
+    assert "Added:</b> BBB" in report
+    assert "Removed:</b> AAA" in report
+    assert scheduled_module.SNAPSHOT_KEY in saved
+    assert json.loads(saved[scheduled_module.SNAPSHOT_KEY]) == {"India EMA": ["BBB"]}
+    # The local file mirror is refreshed too.
+    assert json.loads(path.read_text()) == {"India EMA": ["BBB"]}
+
+
+def test_delta_report_falls_back_to_file_when_turso_empty(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(scheduled_module.state_store, "load", lambda key: None)
+    monkeypatch.setattr(scheduled_module.state_store, "save", lambda key, value: None)
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({"India EMA": ["AAA", "BBB"]}))
+
+    config = _cfg(commands=[_EMA_CSV_CMD])
+    report = run(ScheduledScreenerService(config, path).run())
+
+    assert "Removed:</b> AAA" in report
+    assert "Added:" not in report  # BBB was already present in the file snapshot
+
+
+def test_delta_report_falls_back_when_turso_blob_is_invalid_json(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(scheduled_module.state_store, "load", lambda key: "not json{")
+    monkeypatch.setattr(scheduled_module.state_store, "save", lambda key, value: None)
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({"India EMA": ["BBB"]}))
+
+    config = _cfg(commands=[_EMA_CSV_CMD])
+    report = run(ScheduledScreenerService(config, path).run())
+
+    assert "No changes since last run." in report
+
+
+def test_turso_client_errors_never_crash_a_screener_run(tmp_path, monkeypatch) -> None:
+    class _Broken:
+        def execute(self, stmt, args=None):
+            raise RuntimeError("turso down")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(scheduled_module.state_store, "connect", lambda: _Broken())
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({"India EMA": ["AAA"]}))
+
+    config = _cfg(commands=[_EMA_CSV_CMD])
+    report = run(ScheduledScreenerService(config, path).run())
+
+    assert "Added:</b> BBB" in report
+    assert "Removed:</b> AAA" in report
+    # State still persisted locally despite Turso being down.
+    assert json.loads(path.read_text()) == {"India EMA": ["BBB"]}

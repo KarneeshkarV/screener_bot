@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from screener_bot import config as config_module
@@ -150,3 +152,207 @@ def test_admin_chat_id_optional(monkeypatch) -> None:
 
 def test_load_settings_returns_env_settings() -> None:
     assert isinstance(load_settings(), EnvSettings)
+
+
+def _patch_turso(monkeypatch) -> None:
+    rows = [("AAPL", "us", 267.18, None, "swing_momentum")]
+    monkeypatch.setattr(
+        config_module.portfolio_store, "connect", lambda: _FakeClient(rows)
+    )
+
+
+def test_load_config_without_yaml_uses_defaults(monkeypatch, tmp_path) -> None:
+    _patch_turso(monkeypatch)
+    config = load_config(yaml_path=tmp_path / "missing.yaml")
+    assert config.timezone == "Asia/Kolkata"
+    assert config.scheduled_screener == config_module.DEFAULT_SCHEDULED_SCREENER
+    assert config.alerts == config_module.DEFAULT_ALERTS
+    assert config.rulesets == config_module.DEFAULT_RULESETS
+    assert config.technical_snapshot == config_module.DEFAULT_TECHNICAL_SNAPSHOT
+
+
+def test_yaml_overrides_scalar_and_nested_values(monkeypatch, tmp_path) -> None:
+    _patch_turso(monkeypatch)
+    yaml_path = tmp_path / "bot.yaml"
+    yaml_path.write_text(
+        """
+timezone: America/New_York
+scheduled_screener:
+  enabled: false
+  times: ["09:00"]
+  working_directory: /opt/screener
+  chat_ids: [42]
+  timeout_seconds: 120
+  commands:
+    - label: Only One
+      command: ["echo", "hi"]
+alerts:
+  interval_minutes: 15
+  near_high_pct: 10
+technical_snapshot:
+  expressions:
+    - label: Custom
+      expression: "rsi(close, 7)"
+""",
+        encoding="utf-8",
+    )
+    config = load_config(yaml_path=yaml_path)
+    assert config.timezone == "America/New_York"
+    assert config.scheduled_screener.enabled is False
+    assert config.scheduled_screener.times == ["09:00"]
+    assert config.scheduled_screener.working_directory == "/opt/screener"
+    assert config.scheduled_screener.chat_ids == [42]
+    assert config.scheduled_screener.timeout_seconds == 120
+    assert [c.label for c in config.scheduled_screener.commands] == ["Only One"]
+    assert config.alerts.interval_minutes == 15
+    assert config.alerts.near_high_pct == 10.0
+    assert [e.label for e in config.technical_snapshot.expressions] == ["Custom"]
+
+
+def test_yaml_partial_section_keeps_default_for_omitted_keys(
+    monkeypatch, tmp_path
+) -> None:
+    _patch_turso(monkeypatch)
+    yaml_path = tmp_path / "bot.yaml"
+    yaml_path.write_text("alerts:\n  near_high_pct: 5\n", encoding="utf-8")
+    config = load_config(yaml_path=yaml_path)
+    assert config.alerts.near_high_pct == 5.0
+    # Everything not mentioned keeps its default.
+    assert config.alerts.interval_minutes == 60
+    assert config.alerts.volume_spike_multiple == 2.0
+    assert config.scheduled_screener == config_module.DEFAULT_SCHEDULED_SCREENER
+    assert config.timezone == "Asia/Kolkata"
+
+
+def test_yaml_rulesets_merge_with_defaults(monkeypatch, tmp_path) -> None:
+    _patch_turso(monkeypatch)
+    yaml_path = tmp_path / "bot.yaml"
+    yaml_path.write_text(
+        """
+rulesets:
+  custom:
+    entry:
+      all:
+        - expression: "rsi(close, 14) > 60"
+""",
+        encoding="utf-8",
+    )
+    config = load_config(yaml_path=yaml_path)
+    assert set(config.rulesets) == {"swing_momentum", "custom"}
+    assert config.rulesets["custom"].entry.all[0].expression == "rsi(close, 14) > 60"
+    assert (
+        config.rulesets["swing_momentum"]
+        == config_module.DEFAULT_RULESETS["swing_momentum"]
+    )
+
+
+def test_yaml_ruleset_can_replace_default(monkeypatch, tmp_path) -> None:
+    _patch_turso(monkeypatch)
+    yaml_path = tmp_path / "bot.yaml"
+    yaml_path.write_text(
+        """
+rulesets:
+  swing_momentum:
+    exit:
+      any:
+        - expression: "rsi(close, 14) < 30"
+""",
+        encoding="utf-8",
+    )
+    config = load_config(yaml_path=yaml_path)
+    ruleset = config.rulesets["swing_momentum"]
+    assert ruleset.exit.any[0].expression == "rsi(close, 14) < 30"
+    assert ruleset.entry.all is None
+
+
+def test_yaml_ignores_portfolio_and_telegram_sections(monkeypatch, tmp_path) -> None:
+    _patch_turso(monkeypatch)
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "111")
+    yaml_path = tmp_path / "bot.yaml"
+    yaml_path.write_text(
+        """
+telegram:
+  allowed_chat_ids: [999]
+portfolio:
+  - symbol: TSLA
+    market: us
+    ruleset: swing_momentum
+""",
+        encoding="utf-8",
+    )
+    config = load_config(yaml_path=yaml_path)
+    assert config.telegram.allowed_chat_ids == [111]
+    assert [item.symbol for item in config.portfolio] == ["AAPL"]
+
+
+def test_yaml_invalid_values_fail_fast(monkeypatch, tmp_path) -> None:
+    _patch_turso(monkeypatch)
+    yaml_path = tmp_path / "bot.yaml"
+    yaml_path.write_text("alerts:\n  interval_minutes: 0\n", encoding="utf-8")
+    with pytest.raises(Exception, match="interval_minutes"):
+        load_config(yaml_path=yaml_path)
+
+
+def test_yaml_bad_times_fail_fast(monkeypatch, tmp_path) -> None:
+    _patch_turso(monkeypatch)
+    yaml_path = tmp_path / "bot.yaml"
+    yaml_path.write_text("scheduled_screener:\n  times: ['9am']\n", encoding="utf-8")
+    with pytest.raises(Exception, match="HH:MM"):
+        load_config(yaml_path=yaml_path)
+
+
+def test_yaml_non_mapping_top_level_fails_fast(monkeypatch, tmp_path) -> None:
+    _patch_turso(monkeypatch)
+    yaml_path = tmp_path / "bot.yaml"
+    yaml_path.write_text("- just\n- a\n- list\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="mapping"):
+        load_config(yaml_path=yaml_path)
+
+
+def test_yaml_non_mapping_section_fails_fast(monkeypatch, tmp_path) -> None:
+    _patch_turso(monkeypatch)
+    yaml_path = tmp_path / "bot.yaml"
+    yaml_path.write_text("alerts: [1, 2]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="mapping"):
+        load_config(yaml_path=yaml_path)
+
+
+def test_yaml_non_mapping_rulesets_fails_fast(monkeypatch, tmp_path) -> None:
+    _patch_turso(monkeypatch)
+    yaml_path = tmp_path / "bot.yaml"
+    yaml_path.write_text("rulesets: nope\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="rulesets"):
+        load_config(yaml_path=yaml_path)
+
+
+def test_yaml_empty_file_keeps_defaults(monkeypatch, tmp_path) -> None:
+    _patch_turso(monkeypatch)
+    yaml_path = tmp_path / "bot.yaml"
+    yaml_path.write_text("", encoding="utf-8")
+    config = load_config(yaml_path=yaml_path)
+    assert config.alerts == config_module.DEFAULT_ALERTS
+
+
+def test_checked_in_example_matches_defaults() -> None:
+    import yaml as yaml_module
+
+    example = Path(__file__).resolve().parents[1] / "config" / "bot.yaml.example"
+    raw = yaml_module.safe_load(example.read_text(encoding="utf-8"))
+    assert raw["timezone"] == config_module.DEFAULT_TIMEZONE
+    scheduled = ScheduledScreenerConfig.model_validate(raw["scheduled_screener"])
+    assert scheduled == config_module.DEFAULT_SCHEDULED_SCREENER
+    alerts = AlertsConfig.model_validate(raw["alerts"])
+    assert alerts == config_module.DEFAULT_ALERTS
+    rulesets = {
+        name: config_module.Ruleset.model_validate(spec)
+        for name, spec in raw["rulesets"].items()
+    }
+    assert rulesets == config_module.DEFAULT_RULESETS
+    snapshot = config_module.TechnicalSnapshotConfig.model_validate(
+        raw["technical_snapshot"]
+    )
+    assert snapshot == config_module.DEFAULT_TECHNICAL_SNAPSHOT
+
+
+def test_scheduled_screener_default_working_directory_is_cwd() -> None:
+    assert ScheduledScreenerConfig().working_directory == "."

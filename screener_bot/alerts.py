@@ -8,10 +8,13 @@ from html import escape
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from . import state_store
 from .config import BotConfig
 from .technical import TechnicalService, TechnicalStatus
 
 logger = logging.getLogger(__name__)
+
+STATE_KEY = "alert_state"
 
 # Attention banners prepended to the report when a stop-loss event fires, so a
 # breach is impossible to miss while scrolling. Hit (breached) outranks near.
@@ -198,11 +201,29 @@ class AlertService:
         return "₹" if status.item.market == "india" else "$"
 
     def _load_state(self) -> dict[str, dict]:
+        # Prefer Turso; fall back to the local file when it is unconfigured,
+        # empty, or unreadable. The first run after deploying with Turso reads
+        # the pre-existing local baseline and migrates it on the next save.
+        raw = state_store.load(STATE_KEY)
+        if raw is not None:
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                data = None
+            if data is not None:
+                return self._coerce_state(data)
+        return self._read_state_file()
+
+    def _read_state_file(self) -> dict[str, dict]:
         try:
             with self.state_path.open("r", encoding="utf-8") as fh:
                 raw = json.load(fh)
         except (FileNotFoundError, json.JSONDecodeError, OSError):
             return {}
+        return self._coerce_state(raw)
+
+    @staticmethod
+    def _coerce_state(raw: object) -> dict[str, dict]:
         if not isinstance(raw, dict):
             return {}
         return {
@@ -212,6 +233,12 @@ class AlertService:
         }
 
     def _save_state(self, state: dict[str, dict]) -> None:
+        self._write_state_file(state)
+        # Best-effort mirror to Turso so redeploys keep the baseline; failures
+        # are swallowed inside state_store and never crash an alert run.
+        state_store.save(STATE_KEY, json.dumps(state, sort_keys=True))
+
+    def _write_state_file(self, state: dict[str, dict]) -> None:
         # Write to a temp file and atomically replace so a crash mid-write can
         # never leave a truncated/corrupt state file behind.
         tmp_path = self.state_path.with_name(self.state_path.name + ".tmp")
