@@ -76,6 +76,12 @@ alerts:
   volume_spike_multiple: 2.0   # flag when volume >= N x the 20-day average
   # chat_ids: []               # defaults to telegram.allowed_chat_ids
 
+# Paper-trading entry gate. Exits and stops always run. Missing benchmark data
+# fails open and allows entries.
+paper:
+  regime_gate: true
+  blocked_regimes: [bear]
+
 # Named entry/exit rule groups referenced by portfolio items.
 rulesets:
   swing_momentum:

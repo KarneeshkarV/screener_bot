@@ -122,6 +122,49 @@ class TestEveningSignals:
 
         assert len(reports) == 0
 
+    def test_bear_regime_blocks_entries_but_still_runs_exits(self) -> None:
+        store = MagicMock()
+        signals = MagicMock()
+        store.fetch_portfolios.return_value = [_make_portfolio()]
+        store.fetch_positions.return_value = [_make_position()]
+        signals.check_exit_signals.return_value = {
+            "TCS": SignalResult(
+                ticker="TCS", exit_signal=True, close=3200.0, exit_reason="stop"
+            )
+        }
+        engine = PaperTradingEngine(
+            store=store, signal_service=signals, regime_provider=lambda market: "bear"
+        )
+
+        reports = engine.run_evening_signals()
+
+        signals.check_exit_signals.assert_called_once()
+        signals.scan_entry_signals.assert_not_called()
+        assert any("bear" in note for note in reports[0].notes)
+
+    @pytest.mark.parametrize(
+        ("provider", "enabled"),
+        [(lambda market: None, True), (lambda market: "bear", False)],
+    )
+    def test_regime_gap_fails_open_and_toggle_disables_gate(
+        self, provider, enabled
+    ) -> None:
+        store = MagicMock()
+        signals = MagicMock()
+        store.fetch_portfolios.return_value = [_make_portfolio()]
+        store.fetch_positions.return_value = []
+        signals.scan_entry_signals.return_value = ScanResult(as_of=date.today())
+        engine = PaperTradingEngine(
+            store=store,
+            signal_service=signals,
+            regime_provider=provider,
+            regime_gate=enabled,
+        )
+
+        engine.run_evening_signals()
+
+        signals.scan_entry_signals.assert_called_once()
+
 
 class TestMorningFills:
     def test_fills_buy_orders(self) -> None:
@@ -246,6 +289,52 @@ class TestMetrics:
 
         engine = PaperTradingEngine(store=store, signal_service=signals)
         assert engine.compute_metrics("nonexistent") == {}
+
+
+class TestPublicOperations:
+    def test_store_operations_are_exposed(self) -> None:
+        store = MagicMock()
+        store.fetch_portfolio_by_name.return_value = _make_portfolio()
+        store.fetch_trades.return_value = [{"ticker": "TCS"}]
+        engine = PaperTradingEngine(store=store, signal_service=MagicMock())
+
+        portfolio, trades = engine.get_recent_trades("test-pf", 3)
+        assert portfolio["name"] == "test-pf"
+        assert trades == [{"ticker": "TCS"}]
+        assert (
+            engine.set_portfolio_enabled("test-pf", False)
+            == store.update_portfolio_enabled.return_value
+        )
+        assert engine.reset_portfolio("test-pf") == 100_000
+
+    def test_manual_entry_and_raise_stop(self) -> None:
+        store = MagicMock()
+        signals = MagicMock()
+        store.fetch_portfolios.return_value = [_make_portfolio(market="us")]
+        store.fetch_positions.side_effect = [[], [_make_position(ticker="AAPL")]]
+        store.fetch_pending_orders.return_value = []
+        signals.fetch_close_prices.return_value = {"AAPL": 190.0}
+        engine = PaperTradingEngine(
+            store=store,
+            signal_service=signals,
+            regime_provider=lambda market: "bull",
+        )
+
+        buy = engine.place_entry_order("AAPL", "us")
+        raised = engine.raise_stop("AAPL", "us")
+
+        assert buy["ok"] is True
+        assert raised["ok"] is True
+        store.update_position_stop.assert_called_once_with(1, 3500.0)
+
+    def test_raise_stop_without_position(self) -> None:
+        store = MagicMock()
+        store.fetch_portfolios.return_value = [_make_portfolio(market="us")]
+        store.fetch_positions.return_value = []
+        engine = PaperTradingEngine(store=store, signal_service=MagicMock())
+        result = engine.raise_stop("AAPL", "us")
+        assert result["ok"] is False
+        assert "No open" in result["reason"]
 
 
 class TestPortfolioStatus:

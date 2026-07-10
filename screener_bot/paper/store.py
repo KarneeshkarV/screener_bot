@@ -57,11 +57,18 @@ def ensure_paper_tables(client: _Client) -> None:
             shares          REAL NOT NULL,
             slot_capital    REAL NOT NULL,
             peak_price      REAL NOT NULL,
+            stop_price      REAL,
             created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
             UNIQUE(portfolio_id, ticker)
         )
         """
     )
+    position_columns = {
+        str(row[1])
+        for row in client.execute(f"PRAGMA table_info({_POSITION_TABLE})").rows
+    }
+    if "stop_price" not in position_columns:
+        client.execute(f"ALTER TABLE {_POSITION_TABLE} ADD COLUMN stop_price REAL")
     client.execute(
         f"""
         CREATE TABLE IF NOT EXISTS {_PENDING_TABLE} (
@@ -140,10 +147,14 @@ def _position_row(row: tuple) -> dict[str, Any]:
         "shares": float(row[5]),
         "slot_capital": float(row[6]),
         "peak_price": float(row[7]),
+        "stop_price": _opt_float(row[8]),
     }
 
 
-_POSITION_COLS = "id, portfolio_id, ticker, entry_date, entry_price, shares, slot_capital, peak_price"
+_POSITION_COLS = (
+    "id, portfolio_id, ticker, entry_date, entry_price, shares, slot_capital, "
+    "peak_price, stop_price"
+)
 
 
 def _pending_row(row: tuple) -> dict[str, Any]:
@@ -382,6 +393,14 @@ def update_peak_price(client: _Client, position_id: int, peak_price: float) -> N
     )
 
 
+def update_position_stop(client: _Client, position_id: int, stop_price: float) -> None:
+    ensure_paper_tables(client)
+    client.execute(
+        f"UPDATE {_POSITION_TABLE} SET stop_price = ? WHERE id = ?",
+        [stop_price, position_id],
+    )
+
+
 # ---------------------------------------------------------------------------
 # Pending Order CRUD
 # ---------------------------------------------------------------------------
@@ -600,6 +619,13 @@ class PaperStore:
         client = self._client()
         try:
             update_peak_price(client, position_id, peak_price)
+        finally:
+            client.close()
+
+    def update_position_stop(self, position_id: int, stop_price: float) -> None:
+        client = self._client()
+        try:
+            update_position_stop(client, position_id, stop_price)
         finally:
             client.close()
 

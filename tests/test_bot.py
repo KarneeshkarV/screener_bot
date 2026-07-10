@@ -148,6 +148,58 @@ class StubWatchlist:
         return changed
 
 
+class StubPaper:
+    def __init__(self, *, buy=None, raised=None, open_positions=None):
+        self.buy = buy or {
+            "ok": True,
+            "portfolio": "us-paper",
+            "price": 190.0,
+        }
+        self.raised = raised or {"ok": True, "old_stop": 180.0, "new_stop": 190.0}
+        self.open_positions = set(open_positions or [])
+        self.buy_calls: list[tuple[str, str]] = []
+        self.raise_calls: list[tuple[str, str]] = []
+
+    def configure_regime_gate(self, provider, *, enabled, blocked_regimes):
+        return None
+
+    def open_symbols(self):
+        return self.open_positions
+
+    def place_entry_order(self, symbol, market):
+        self.buy_calls.append((symbol, market))
+        return self.buy
+
+    def raise_stop(self, symbol, market):
+        self.raise_calls.append((symbol, market))
+        return self.raised
+
+    def get_all_portfolios_status(self):
+        return [
+            {
+                "portfolio": {"name": "us-paper", "market": "us"},
+                "total_return_pct": 12.0,
+            }
+        ]
+
+    def compute_metrics(self, name):
+        return {
+            "trade_count": 1,
+            "winning_trades": 1,
+            "losing_trades": 0,
+            "hit_rate": 100.0,
+            "total_pnl": 1200.0,
+            "avg_return_pct": 12.0,
+            "best_trade": 12.0,
+            "worst_trade": 12.0,
+            "profit_factor": float("inf"),
+            "avg_days_held": 4.0,
+        }
+
+    def equity_curve(self, name):
+        return [("2025-01-01", 10_000.0), ("2025-01-05", 11_200.0)]
+
+
 def _settings(token="123:ABC") -> EnvSettings:
     return EnvSettings(telegram_bot_token=token)
 
@@ -188,6 +240,7 @@ def _build(
     alert=None,
     insights=None,
     watchlist=None,
+    paper=None,
 ):
     return build_application(
         _settings(),
@@ -196,6 +249,7 @@ def _build(
         ownership or StubOwnership(),
         screener or StubScreener(),
         alert or StubAlert(),
+        paper_engine=paper or StubPaper(),
         insights_service=insights or StubInsights(),
         watchlist_store=watchlist or StubWatchlist(),
     )
@@ -307,6 +361,11 @@ def test_holdings_keyboard_groups_into_rows_of_three() -> None:
 def test_build_application_requires_token() -> None:
     with pytest.raises(RuntimeError):
         build_application(SimpleNamespace(telegram_bot_token=""), _config())
+
+
+def test_bot_never_reaches_into_paper_store() -> None:
+    source = (botmod.__file__ and open(botmod.__file__, encoding="utf-8").read()) or ""
+    assert "paper_engine._store" not in source
 
 
 def test_build_application_constructs_default_services(monkeypatch) -> None:
@@ -1268,6 +1327,22 @@ def test_watchlist_commands_are_registered() -> None:
         assert handler(app, command) is not None
 
 
+def test_paper_metrics_command_formats_benchmark_line(monkeypatch) -> None:
+    class Fetcher:
+        def fetch(self, tickers, start, end):
+            index = pd.date_range("2025-01-01", periods=2)
+            return {tickers[0]: pd.DataFrame({"close": [100.0, 110.0]}, index=index)}
+
+    technical = StubTechnical()
+    technical.price_fetcher = Fetcher()
+    monkeypatch.setattr(botmod, "render_equity_curve", lambda curves: None)
+    app = _build(technical=technical, paper=StubPaper())
+    update = make_update()
+    run(handler(app, "paper_metrics")(update, make_context(args=["us-paper"])))
+    body = "\n".join(texts(update.message))
+    assert "Portfolio vs S&amp;P 500: +12.00% vs +10.00%" in body
+
+
 def test_watch_adds_and_infers_market() -> None:
     wl = StubWatchlist()
     app = _build(watchlist=wl)
@@ -1418,6 +1493,15 @@ def test_alert_keyboard_empty_is_none() -> None:
     assert botmod._alert_keyboard([]) is None
 
 
+def test_alert_keyboard_adds_raise_stop_only_for_open_position() -> None:
+    rows = botmod._alert_keyboard(
+        [("AAPL", "us"), ("TSLA", "us")], {("AAPL", "us")}
+    ).inline_keyboard
+    assert len(rows[0]) == 3
+    assert rows[0][2].callback_data == "rs|us|AAPL"
+    assert len(rows[1]) == 2
+
+
 # --- screener delta keyboard -------------------------------------------------
 
 
@@ -1427,6 +1511,7 @@ def test_screener_keyboard_caps_and_labels() -> None:
     assert len(rows) == botmod._SCREENER_BUTTON_LIMIT
     assert rows[0][0].callback_data.startswith("w|us|SYM0")
     assert rows[0][1].callback_data.startswith("cv|us|SYM0")
+    assert rows[0][2].callback_data.startswith("pb|us|SYM0")
 
 
 def test_screener_keyboard_none_when_empty() -> None:
@@ -1436,7 +1521,7 @@ def test_screener_keyboard_none_when_empty() -> None:
 
 def test_callback_data_never_exceeds_64_bytes() -> None:
     long_symbol = "NSE:" + "X" * 90
-    for action in ("c", "d", "w", "cv"):
+    for action in ("c", "d", "w", "cv", "pb", "rs"):
         data = botmod._callback_data(action, "india", long_symbol)
         assert len(data.encode("utf-8")) <= 64
 
@@ -1490,6 +1575,53 @@ def test_callback_watch_infers_market_when_blank() -> None:
     update = make_update(callback_data="w||NSE:TCS")
     run(callback_handler(app)(update, make_context()))
     assert wl.add_calls == [("NSE:TCS", "india")]
+
+
+def test_callback_paper_buy_success() -> None:
+    paper = StubPaper()
+    app = _build(paper=paper)
+    update = make_update(callback_data="pb|us|AAPL")
+    run(callback_handler(app)(update, make_context()))
+    assert paper.buy_calls == [("AAPL", "us")]
+    assert any(
+        "Paper buy queued" in text for text in texts(update.callback_query.message)
+    )
+
+
+def test_callback_raise_stop_success_and_no_position() -> None:
+    paper = StubPaper()
+    app = _build(paper=paper)
+    update = make_update(callback_data="rs|us|AAPL")
+    run(callback_handler(app)(update, make_context()))
+    assert paper.raise_calls == [("AAPL", "us")]
+    assert any(
+        "180.00 → 190.00" in text for text in texts(update.callback_query.message)
+    )
+
+    paper = StubPaper(raised={"ok": False, "reason": "No open paper position."})
+    app = _build(paper=paper)
+    update = make_update(callback_data="rs|us|AAPL")
+    run(callback_handler(app)(update, make_context()))
+    assert any(
+        "No open paper position" in text
+        for text in texts(update.callback_query.message)
+    )
+
+
+def test_callback_paper_actions_auth_reject_and_malformed() -> None:
+    paper = StubPaper()
+    app = _build(paper=paper)
+    update = make_update(chat_id=999, callback_data="pb|us|AAPL")
+    run(callback_handler(app)(update, make_context()))
+    update.callback_query.answer.assert_awaited_once_with(
+        "Unauthorized chat.", show_alert=True
+    )
+    assert paper.buy_calls == []
+
+    update = make_update(callback_data="rs|us")
+    run(callback_handler(app)(update, make_context()))
+    update.callback_query.answer.assert_awaited()
+    assert paper.raise_calls == []
 
 
 def test_callback_malformed_two_parts_ignored() -> None:

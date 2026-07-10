@@ -207,6 +207,22 @@ class PaperTradingConfig(BaseModel):
     portfolios: dict[str, PaperPortfolioConfig] = Field(default_factory=dict)
 
 
+class PaperConfig(BaseModel):
+    """Runtime controls for paper-trading entry decisions."""
+
+    regime_gate: bool = True
+    blocked_regimes: list[str] = Field(default_factory=lambda: ["bear"])
+
+    @field_validator("blocked_regimes")
+    @classmethod
+    def valid_regimes(cls, value: list[str]) -> list[str]:
+        allowed = {"bull", "pullback", "bear", "unknown"}
+        normalized = [item.strip().lower() for item in value]
+        if any(item not in allowed for item in normalized):
+            raise ValueError("blocked_regimes must contain valid trend regimes")
+        return normalized
+
+
 class BotConfig(BaseModel):
     timezone: str = "Asia/Kolkata"
     telegram: TelegramConfig
@@ -219,6 +235,7 @@ class BotConfig(BaseModel):
         default_factory=ScheduledScreenerConfig
     )
     alerts: AlertsConfig = Field(default_factory=AlertsConfig)
+    paper: PaperConfig = Field(default_factory=PaperConfig)
     paper_trading: PaperTradingConfig = Field(default_factory=PaperTradingConfig)
 
     @field_validator("portfolio")
@@ -315,6 +332,8 @@ DEFAULT_ALERTS = AlertsConfig(
     volume_spike_multiple=2.0,
     volume_z_threshold=2.0,
 )
+
+DEFAULT_PAPER = PaperConfig()
 
 DEFAULT_RULESETS: dict[str, Ruleset] = {
     "swing_momentum": Ruleset(
@@ -433,6 +452,7 @@ def load_config(
             DEFAULT_SCHEDULED_SCREENER, overrides.get("scheduled_screener")
         ),
         alerts=_merge_model(DEFAULT_ALERTS, overrides.get("alerts")),
+        paper=_merge_model(DEFAULT_PAPER, overrides.get("paper")),
         paper_trading=paper_trading,
     )
 

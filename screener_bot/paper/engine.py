@@ -9,6 +9,7 @@ All methods are synchronous; callers should wrap in ``asyncio.to_thread``.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -36,6 +37,8 @@ class DailyReport:
     market: str
     actions: list[TradeAction] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    pending_orders: int = 0
     open_count: int = 0
     total_slots: int = 0
     current_cash: float = 0.0
@@ -50,9 +53,27 @@ class PaperTradingEngine:
         self,
         store: PaperStore | None = None,
         signal_service: SignalService | None = None,
+        regime_provider: Callable[[str], str | None] | None = None,
+        regime_gate: bool = True,
+        blocked_regimes: list[str] | None = None,
     ) -> None:
         self._store = store or PaperStore()
         self._signals = signal_service or SignalService()
+        self._regime_provider = regime_provider
+        self._regime_gate = regime_gate
+        self._blocked_regimes = set(blocked_regimes or ["bear"])
+
+    def configure_regime_gate(
+        self,
+        provider: Callable[[str], str | None] | None,
+        *,
+        enabled: bool,
+        blocked_regimes: list[str],
+    ) -> None:
+        """Configure the entry-only market regime gate."""
+        self._regime_provider = provider
+        self._regime_gate = enabled
+        self._blocked_regimes = set(blocked_regimes)
 
     # ------------------------------------------------------------------
     # Phase 1 — Evening signal evaluation
@@ -92,7 +113,29 @@ class PaperTradingEngine:
         # 2. Check entry signals (only if free slots anticipated)
         free_slots = pf["slots"] - len(positions) + pending_sell_count
         if free_slots > 0:
-            self._create_entry_orders(pf, positions, free_slots)
+            blocked, note = self._entries_blocked(pf["market"])
+            if note:
+                report.notes.append(note)
+            if not blocked:
+                self._create_entry_orders(pf, positions, free_slots)
+        report.pending_orders = len(self._store.fetch_pending_orders(portfolio_id))
+
+    def _entries_blocked(self, market: str) -> tuple[bool, str | None]:
+        if not self._regime_gate:
+            return False, None
+        if self._regime_provider is None:
+            logger.warning(
+                "paper regime gate has no provider; allowing %s entries", market
+            )
+            return False, "Regime unavailable; entries allowed (fail open)."
+        regime = self._regime_provider(market)
+        if regime is None:
+            logger.warning("paper regime unavailable; allowing %s entries", market)
+            return False, "Regime unavailable; entries allowed (fail open)."
+        if regime in self._blocked_regimes:
+            logger.info("paper %s entries blocked by %s regime", market, regime)
+            return True, f"New entries skipped: {regime} market regime."
+        return False, None
 
     def _create_exit_orders(self, pf: dict, positions: list[dict]) -> int:
         """Evaluate exit signals and create pending sell orders. Return count."""
@@ -107,10 +150,15 @@ class PaperTradingEngine:
 
         for pos in positions:
             entry = pos["entry_price"]
+            explicit_stop = pos.get("stop_price")
+            if explicit_stop is not None:
+                stop_prices[pos["ticker"]] = float(explicit_stop)
             if pf.get("stop_loss_pct"):
                 sp = compute_stop_price(entry, pf["stop_loss_pct"])
                 if sp is not None:
-                    stop_prices[pos["ticker"]] = sp
+                    stop_prices[pos["ticker"]] = max(
+                        stop_prices.get(pos["ticker"], 0.0), sp
+                    )
             if pf.get("take_profit_pct"):
                 tp = compute_target_price(entry, pf["take_profit_pct"])
                 if tp is not None:
@@ -409,7 +457,10 @@ class PaperTradingEngine:
             if open_px is None:
                 continue
 
-            if check_stop_hit(open_px, pos["entry_price"], pf.get("stop_loss_pct")):
+            explicit_stop = pos.get("stop_price")
+            if explicit_stop is not None and open_px <= explicit_stop:
+                reason = "raised_stop"
+            elif check_stop_hit(open_px, pos["entry_price"], pf.get("stop_loss_pct")):
                 reason = "stop"
             elif check_trailing_stop_hit(
                 open_px, pos["peak_price"], pf.get("trailing_stop_pct")
@@ -547,6 +598,127 @@ class PaperTradingEngine:
                 statuses.append(status)
         return statuses
 
+    def open_symbols(self) -> set[tuple[str, str]]:
+        """Return ``(ticker, market)`` pairs for all open positions."""
+        result: set[tuple[str, str]] = set()
+        for pf in self._store.fetch_portfolios():
+            for position in self._store.fetch_positions(pf["id"]):
+                result.add((str(position["ticker"]), str(pf["market"])))
+        return result
+
+    def get_recent_trades(
+        self, portfolio_name: str, limit: int = 50
+    ) -> tuple[dict, list[dict]] | None:
+        """Return a portfolio and its recent trades."""
+        pf = self._store.fetch_portfolio_by_name(portfolio_name)
+        if pf is None:
+            return None
+        return pf, self._store.fetch_trades(pf["id"], limit)
+
+    def get_all_trades(self, portfolio_name: str) -> list[dict] | None:
+        """Return complete chronological trade history, or None if unknown."""
+        pf = self._store.fetch_portfolio_by_name(portfolio_name)
+        if pf is None:
+            return None
+        return self._store.fetch_all_trades(pf["id"])
+
+    def set_portfolio_enabled(self, portfolio_name: str, enabled: bool) -> int:
+        """Enable or disable a named portfolio."""
+        return self._store.update_portfolio_enabled(portfolio_name, enabled)
+
+    def reset_portfolio(self, portfolio_name: str) -> float | None:
+        """Reset a portfolio and return its initial capital when found."""
+        pf = self._store.fetch_portfolio_by_name(portfolio_name)
+        if pf is None:
+            return None
+        self._store.reset_portfolio(pf["id"], pf["initial_capital"])
+        return float(pf["initial_capital"])
+
+    def equity_curve(self, portfolio_name: str) -> list[tuple[str, float]]:
+        """Reconstruct realized equity from closed fills."""
+        pf = self._store.fetch_portfolio_by_name(portfolio_name)
+        if pf is None:
+            return []
+        trades = self._store.fetch_all_trades(pf["id"])
+        if not trades:
+            return []
+        equity = float(pf["initial_capital"])
+        points = [(min(str(t["entry_date"]) for t in trades), equity)]
+        by_date: dict[str, float] = {}
+        for trade in trades:
+            exit_date = str(trade["exit_date"])
+            by_date[exit_date] = by_date.get(exit_date, 0.0) + float(trade["pnl"])
+        for exit_date in sorted(by_date):
+            equity += by_date[exit_date]
+            points.append((exit_date, equity))
+        return points
+
+    def place_entry_order(self, ticker: str, market: str) -> dict:
+        """Place a pending paper buy in the first eligible market portfolio."""
+        blocked, note = self._entries_blocked(market)
+        if blocked:
+            return {"ok": False, "reason": note or "Entries are currently blocked."}
+        for pf in self._get_target_portfolios(None, market):
+            positions = self._store.fetch_positions(pf["id"])
+            pending = self._store.fetch_pending_orders(pf["id"])
+            if any(p["ticker"] == ticker for p in positions):
+                return {"ok": False, "reason": f"{ticker} is already held."}
+            if any(o["ticker"] == ticker and o["side"] == "buy" for o in pending):
+                return {
+                    "ok": False,
+                    "reason": f"A buy for {ticker} is already pending.",
+                }
+            pending_buys = sum(o["side"] == "buy" for o in pending)
+            if len(positions) + pending_buys >= pf["slots"]:
+                continue
+            price = self._signals.fetch_close_prices([ticker], market).get(ticker)
+            if price is None or price <= 0:
+                return {"ok": False, "reason": f"No price data available for {ticker}."}
+            self._store.insert_pending_order(
+                portfolio_id=pf["id"],
+                ticker=ticker,
+                side="buy",
+                reason="manual_entry",
+                signal_price=price,
+                signal_date=date.today().isoformat(),
+            )
+            return {
+                "ok": True,
+                "portfolio": pf["name"],
+                "ticker": ticker,
+                "price": price,
+            }
+        return {"ok": False, "reason": f"No free {market} paper portfolio slots."}
+
+    def raise_stop(self, ticker: str, market: str) -> dict:
+        """Raise an open position's explicit stop to at least breakeven."""
+        for pf in self._get_target_portfolios(None, market):
+            positions = self._store.fetch_positions(pf["id"])
+            pos = next((item for item in positions if item["ticker"] == ticker), None)
+            if pos is None:
+                continue
+            configured = (
+                pos["entry_price"] * (1 - pf["stop_loss_pct"])
+                if pf.get("stop_loss_pct")
+                else 0.0
+            )
+            old_stop = max(float(pos.get("stop_price") or 0.0), configured)
+            new_stop = max(old_stop, float(pos["entry_price"]))
+            if new_stop <= old_stop:
+                return {
+                    "ok": False,
+                    "reason": f"Stop for {ticker} is already at breakeven or higher.",
+                }
+            self._store.update_position_stop(pos["id"], new_stop)
+            return {
+                "ok": True,
+                "portfolio": pf["name"],
+                "ticker": ticker,
+                "old_stop": old_stop,
+                "new_stop": new_stop,
+            }
+        return {"ok": False, "reason": f"No open paper position for {ticker}."}
+
     def compute_metrics(self, portfolio_name: str) -> dict:
         """On-demand performance metrics from trade history."""
         pf = self._store.fetch_portfolio_by_name(portfolio_name)
@@ -562,6 +734,43 @@ class PaperTradingEngine:
         avg_return = sum(t["return_pct"] for t in trades) / len(trades)
         gross_profit = sum(t["pnl"] for t in winners) if winners else 0.0
         gross_loss = abs(sum(t["pnl"] for t in losers)) if losers else 0.0
+        equity = float(pf["initial_capital"])
+        peak = equity
+        max_drawdown = 0.0
+        for trade in trades:
+            equity += float(trade["pnl"])
+            peak = max(peak, equity)
+            if peak > 0:
+                max_drawdown = max(max_drawdown, (peak - equity) / peak * 100)
+
+        dated = [t for t in trades if t.get("entry_date") and t.get("exit_date")]
+        exposure_pct = 0.0
+        if dated and pf["initial_capital"] > 0:
+            start = min(date.fromisoformat(str(t["entry_date"])) for t in dated)
+            end = max(date.fromisoformat(str(t["exit_date"])) for t in dated)
+            period_days = max((end - start).days, 1)
+            capital_days = sum(
+                float(t.get("entry_price", 0.0))
+                * float(t.get("shares", 0.0))
+                * max(int(t.get("days_held", 0)), 1)
+                for t in dated
+            )
+            exposure_pct = capital_days / (pf["initial_capital"] * period_days) * 100
+
+        per_ticker: list[dict] = []
+        for ticker in sorted({str(t.get("ticker", "Unknown")) for t in trades}):
+            ticker_trades = [
+                t for t in trades if str(t.get("ticker", "Unknown")) == ticker
+            ]
+            ticker_winners = sum(float(t["pnl"]) > 0 for t in ticker_trades)
+            per_ticker.append(
+                {
+                    "ticker": ticker,
+                    "trades": len(ticker_trades),
+                    "win_rate": ticker_winners / len(ticker_trades) * 100,
+                    "pnl": sum(float(t["pnl"]) for t in ticker_trades),
+                }
+            )
 
         return {
             "trade_count": len(trades),
@@ -576,6 +785,10 @@ class PaperTradingEngine:
             "avg_days_held": sum(t["days_held"] for t in trades) / len(trades),
             "winning_trades": len(winners),
             "losing_trades": len(losers),
+            "total_return_pct": total_pnl / pf["initial_capital"] * 100,
+            "max_drawdown_pct": max_drawdown,
+            "exposure_pct": exposure_pct,
+            "per_ticker": per_ticker,
         }
 
     # ------------------------------------------------------------------

@@ -110,6 +110,9 @@ def format_daily_report(reports: list[DailyReport]) -> str:
             for error in report.errors:
                 lines.append(f"⚠️ {escape(error)}")
 
+        for note in report.notes:
+            lines.append(f"ℹ️ {escape(note)}")
+
         lines.append("")
 
     return "\n".join(lines)
@@ -205,10 +208,31 @@ def format_trades(trades: list[dict], portfolio_name: str, market: str) -> str:
     return "\n".join(lines)
 
 
-def format_metrics(metrics: dict, portfolio_name: str, market: str) -> str:
+def format_metrics(
+    metrics: dict,
+    portfolio_name: str,
+    market: str,
+    *,
+    portfolio_return: float | None = None,
+    benchmark_return: float | None = None,
+) -> str:
     """Format performance metrics."""
-    if not metrics or metrics.get("trade_count", 0) == 0:
-        return f"📊 <b>{escape(portfolio_name)}</b> — No trades for metrics."
+    if not metrics:
+        return f"📊 <b>{escape(portfolio_name)}</b> — Portfolio not found."
+
+    if metrics.get("trade_count", 0) == 0:
+        lines = [f"📊 <b>{escape(portfolio_name)}</b> — No trades for metrics."]
+        if portfolio_return is not None:
+            benchmark = "NIFTY" if market == "india" else "S&amp;P 500"
+            benchmark_text = (
+                _fmt_pct(benchmark_return)
+                if benchmark_return is not None
+                else "unavailable"
+            )
+            lines.append(
+                f"Portfolio vs {benchmark}: {_fmt_pct(portfolio_return)} vs {benchmark_text}"
+            )
+        return "\n".join(lines)
 
     lines = [
         f"📊 <b>Performance — {escape(portfolio_name)}</b>",
@@ -217,12 +241,33 @@ def format_metrics(metrics: dict, portfolio_name: str, market: str) -> str:
         f"({metrics['winning_trades']}W / {metrics['losing_trades']}L)",
         f"Hit Rate: {metrics['hit_rate']:.1f}%",
         f"Total P&L: {_fmt_money(metrics['total_pnl'], market)}",
+        f"Realized Return: {_fmt_pct(metrics.get('total_return_pct', 0.0))}",
         f"Avg Return: {_fmt_pct(metrics['avg_return_pct'])}",
         f"Best Trade: {_fmt_pct(metrics['best_trade'])}",
         f"Worst Trade: {_fmt_pct(metrics['worst_trade'])}",
         f"Profit Factor: {metrics['profit_factor']:.2f}",
         f"Avg Days Held: {metrics['avg_days_held']:.1f}",
+        f"Max Drawdown: {metrics.get('max_drawdown_pct', 0.0):.2f}%",
+        f"Exposure: {metrics.get('exposure_pct', 0.0):.1f}%",
     ]
+    per_ticker = metrics.get("per_ticker", [])
+    if per_ticker:
+        lines.extend(["", "<b>Per symbol:</b>"])
+        for item in per_ticker:
+            lines.append(
+                f"  {escape(item['ticker'])}: {item['trades']} trades, "
+                f"{item['win_rate']:.0f}% wins, {_fmt_money(item['pnl'], market)}"
+            )
+    if portfolio_return is not None:
+        benchmark = "NIFTY" if market == "india" else "S&amp;P 500"
+        benchmark_text = (
+            _fmt_pct(benchmark_return)
+            if benchmark_return is not None
+            else "unavailable"
+        )
+        lines.append(
+            f"Portfolio vs {benchmark}: {_fmt_pct(portfolio_return)} vs {benchmark_text}"
+        )
     return "\n".join(lines)
 
 

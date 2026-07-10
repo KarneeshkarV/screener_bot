@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from datetime import datetime, time
+from datetime import date, datetime, time
 from html import escape
 from time import monotonic
 from zoneinfo import ZoneInfo
@@ -24,7 +24,7 @@ from telegram.ext import (
 
 from . import portfolio_store
 from .alerts import AlertService
-from .charts import render_price_chart
+from .charts import render_equity_curve, render_price_chart
 from .config import BotConfig, EnvSettings, PortfolioItem
 from .formatting import (
     format_detail_report,
@@ -40,8 +40,10 @@ from .insights import (
 )
 from .ownership import OwnershipService
 from .paper.engine import PaperTradingEngine
+from .paper.market_data import PaperMarketData
 from .paper.reporting import (
     format_daily_report,
+    format_metrics,
     format_portfolios_list,
     format_portfolio_status,
     format_trades,
@@ -75,6 +77,7 @@ HELP_TEXT = (
     "/paper_status [name] - paper portfolio status\n"
     "/paper_portfolios - list all paper portfolios\n"
     "/paper_trades [name] - recent paper trades\n"
+    "/paper_metrics [name] - metrics, benchmark comparison + equity curve\n"
     "/paper_enable name - enable a paper portfolio\n"
     "/paper_disable name - disable a paper portfolio\n"
     "/paper_reset name - reset a paper portfolio\n"
@@ -124,11 +127,15 @@ CALLBACK_CHART = "c"
 CALLBACK_DETAIL = "d"
 CALLBACK_WATCH = "w"
 CALLBACK_CONVICTION = "cv"
+CALLBACK_PAPER_BUY = "pb"
+CALLBACK_RAISE_STOP = "rs"
 _CALLBACK_ACTIONS = (
     CALLBACK_CHART,
     CALLBACK_DETAIL,
     CALLBACK_WATCH,
     CALLBACK_CONVICTION,
+    CALLBACK_PAPER_BUY,
+    CALLBACK_RAISE_STOP,
 )
 # Cap inline buttons so an alert / screener message never sprouts a huge grid.
 _ALERT_BUTTON_LIMIT = 6
@@ -157,6 +164,7 @@ BOT_COMMANDS = [
     BotCommand("paper_status", "Paper portfolio status"),
     BotCommand("paper_portfolios", "List all paper portfolios"),
     BotCommand("paper_trades", "Recent paper trades"),
+    BotCommand("paper_metrics", "Paper metrics and equity curve"),
     BotCommand("paper_enable", "Enable a paper portfolio"),
     BotCommand("paper_disable", "Disable a paper portfolio"),
     BotCommand("paper_reset", "Reset a paper portfolio"),
@@ -248,35 +256,41 @@ def _holdings_keyboard(config: BotConfig) -> InlineKeyboardMarkup:
 
 def _callback_data(action: str, market: str, symbol: str) -> str:
     """Compact ``action|market|symbol`` callback data (≤64 bytes)."""
-    return f"{action}|{market}|{symbol}"[:64]
+    raw = f"{action}|{market}|{symbol}".encode("utf-8")[:64]
+    return raw.decode("utf-8", errors="ignore")
 
 
 def _alert_keyboard(
     changed: list[tuple[str, str]],
+    open_positions: set[tuple[str, str]] | None = None,
 ) -> InlineKeyboardMarkup | None:
     """One [Chart] [Detail] row per changed symbol, capped for sanity."""
     buttons: list[list[InlineKeyboardButton]] = []
     for symbol, market in changed[:_ALERT_BUTTON_LIMIT]:
         label = symbol.split(":")[-1]
-        buttons.append(
-            [
+        row = [
+            InlineKeyboardButton(
+                f"📈 Chart {label}",
+                callback_data=_callback_data(CALLBACK_CHART, market, symbol),
+            ),
+            InlineKeyboardButton(
+                f"🔎 Detail {label}",
+                callback_data=_callback_data(CALLBACK_DETAIL, market, symbol),
+            ),
+        ]
+        if open_positions and (symbol, market) in open_positions:
+            row.append(
                 InlineKeyboardButton(
-                    f"📈 Chart {label}",
-                    callback_data=_callback_data(CALLBACK_CHART, market, symbol),
-                ),
-                InlineKeyboardButton(
-                    f"🔎 Detail {label}",
-                    callback_data=_callback_data(CALLBACK_DETAIL, market, symbol),
-                ),
-            ]
-        )
-        # TODO(batch-5): add a [Raise stop] button here once paper-trading
-        # integration lands, using the same callback dispatcher.
+                    f"⬆️ Raise stop {label}",
+                    callback_data=_callback_data(CALLBACK_RAISE_STOP, market, symbol),
+                )
+            )
+        buttons.append(row)
     return InlineKeyboardMarkup(buttons) if buttons else None
 
 
 def _screener_keyboard(service: object) -> InlineKeyboardMarkup | None:
-    """[Watch] [Conviction] buttons for the first few newly-added symbols."""
+    """Action buttons for the first few newly-added symbols."""
     added: list[tuple[str, str]] = list(getattr(service, "last_added", []) or [])
     buttons: list[list[InlineKeyboardButton]] = []
     for symbol, market in added[:_SCREENER_BUTTON_LIMIT]:
@@ -290,6 +304,10 @@ def _screener_keyboard(service: object) -> InlineKeyboardMarkup | None:
                 InlineKeyboardButton(
                     f"🎯 Conviction {label}",
                     callback_data=_callback_data(CALLBACK_CONVICTION, market, symbol),
+                ),
+                InlineKeyboardButton(
+                    f"📝 Paper buy {label}",
+                    callback_data=_callback_data(CALLBACK_PAPER_BUY, market, symbol),
                 ),
             ]
         )
@@ -360,6 +378,13 @@ def build_application(
     alert_service = alert_service or AlertService(config, technical_service)
     portfolio_repo = portfolio_repo or portfolio_store.PortfolioRepo()
     paper_engine = paper_engine or PaperTradingEngine()
+    price_fetcher = getattr(technical_service, "price_fetcher", None)
+    paper_market_data = PaperMarketData(price_fetcher) if price_fetcher else None
+    paper_engine.configure_regime_gate(
+        paper_market_data.regime if paper_market_data else None,
+        enabled=config.paper.regime_gate,
+        blocked_regimes=config.paper.blocked_regimes,
+    )
     # Shares the technical service's price cache for on-demand analysis.
     insights_service = insights_service or InsightsService(technical_service)
     app = Application.builder().token(settings.telegram_bot_token).build()
@@ -892,14 +917,31 @@ def build_application(
             await update.message.reply_text(message, parse_mode=ParseMode.HTML)
 
     def _alert_pass() -> tuple[
-        str | None, list[tuple[str, str]], str | None, list[tuple[str, str]]
+        str | None,
+        list[tuple[str, str]],
+        str | None,
+        list[tuple[str, str]],
+        set[tuple[str, str]],
     ]:
         """Run both alert diffs on a worker thread; returns reports + changes."""
         portfolio_report = alert_service.evaluate()
         portfolio_changed = list(alert_service.last_changed)
         watch_report = alert_service.evaluate_watchlist(_watchlist_items())
         watch_changed = list(alert_service.last_changed)
-        return portfolio_report, portfolio_changed, watch_report, watch_changed
+        try:
+            open_positions = paper_engine.open_symbols()
+        except Exception:
+            logging.warning(
+                "paper positions unavailable for alert buttons", exc_info=True
+            )
+            open_positions = set()
+        return (
+            portfolio_report,
+            portfolio_changed,
+            watch_report,
+            watch_changed,
+            open_positions,
+        )
 
     async def alerts_command(
         update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -918,6 +960,7 @@ def build_application(
                     changed,
                     watch_report,
                     watch_changed,
+                    open_positions,
                 ) = await asyncio.to_thread(_alert_pass)
             except Exception:
                 logging.exception("manual alert check failed")
@@ -927,8 +970,8 @@ def build_application(
                 await update.message.reply_text("No changes since last check.")
                 return
             for text, keyboard in (
-                (report, _alert_keyboard(changed)),
-                (watch_report, _alert_keyboard(watch_changed)),
+                (report, _alert_keyboard(changed, open_positions)),
+                (watch_report, _alert_keyboard(watch_changed, open_positions)),
             ):
                 if not text:
                     continue
@@ -951,14 +994,15 @@ def build_application(
                     changed,
                     watch_report,
                     watch_changed,
+                    open_positions,
                 ) = await asyncio.to_thread(_alert_pass)
             except Exception as exc:
                 logging.exception("scheduled alert check failed")
                 await notifier.notify(context.bot, "portfolio-alerts", exc)
                 return
             for text, keyboard in (
-                (report, _alert_keyboard(changed)),
-                (watch_report, _alert_keyboard(watch_changed)),
+                (report, _alert_keyboard(changed, open_positions)),
+                (watch_report, _alert_keyboard(watch_changed, open_positions)),
             ):
                 if not text:
                     continue
@@ -1016,6 +1060,48 @@ def build_application(
         else:
             await message.reply_text(f"{symbol} is already on the watchlist.")
 
+    async def _paper_buy_from_callback(
+        message, symbol: str, market: str | None
+    ) -> None:
+        resolved = market or _infer_market(symbol)
+        try:
+            result = await asyncio.to_thread(
+                paper_engine.place_entry_order, symbol, resolved
+            )
+        except Exception:
+            logging.exception("paper buy failed for %s", symbol)
+            await message.reply_text("Paper buy failed. See logs.")
+            return
+        if result.get("ok"):
+            await message.reply_text(
+                f"📝 Paper buy queued: {symbol} @ {result['price']:.2f} "
+                f"in {result['portfolio']}."
+            )
+        else:
+            await message.reply_text(
+                f"Paper buy failed: {result.get('reason', 'unknown error')}"
+            )
+
+    async def _raise_stop_from_callback(
+        message, symbol: str, market: str | None
+    ) -> None:
+        resolved = market or _infer_market(symbol)
+        try:
+            result = await asyncio.to_thread(paper_engine.raise_stop, symbol, resolved)
+        except Exception:
+            logging.exception("raising paper stop failed for %s", symbol)
+            await message.reply_text("Raise stop failed. See logs.")
+            return
+        if result.get("ok"):
+            await message.reply_text(
+                f"⬆️ {symbol} stop raised: {result['old_stop']:.2f} → "
+                f"{result['new_stop']:.2f}."
+            )
+        else:
+            await message.reply_text(
+                f"Raise stop failed: {result.get('reason', 'unknown error')}"
+            )
+
     async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
         if query is None:
@@ -1043,6 +1129,10 @@ def build_application(
             await _send_conviction_message(message, symbol, resolved_market)
         elif action == CALLBACK_WATCH:
             await _watch_from_callback(message, symbol, resolved_market)
+        elif action == CALLBACK_PAPER_BUY:
+            await _paper_buy_from_callback(message, symbol, resolved_market)
+        elif action == CALLBACK_RAISE_STOP:
+            await _raise_stop_from_callback(message, symbol, resolved_market)
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
@@ -1130,15 +1220,13 @@ def build_application(
             except ValueError:
                 pass
         try:
-            pf = await asyncio.to_thread(
-                paper_engine._store.fetch_portfolio_by_name, name
+            result = await asyncio.to_thread(
+                paper_engine.get_recent_trades, name, limit
             )
-            if pf is None:
+            if result is None:
                 await update.message.reply_text(f"Portfolio '{name}' not found.")
                 return
-            trades = await asyncio.to_thread(
-                paper_engine._store.fetch_trades, pf["id"], limit
-            )
+            pf, trades = result
             report = format_trades(trades, name, pf["market"])
         except Exception:
             logging.exception("paper_trades failed")
@@ -1158,7 +1246,7 @@ def build_application(
         name = context.args[0]
         try:
             updated = await asyncio.to_thread(
-                paper_engine._store.update_portfolio_enabled, name, True
+                paper_engine.set_portfolio_enabled, name, True
             )
         except Exception:
             logging.exception("paper_enable failed")
@@ -1180,7 +1268,7 @@ def build_application(
         name = context.args[0]
         try:
             updated = await asyncio.to_thread(
-                paper_engine._store.update_portfolio_enabled, name, False
+                paper_engine.set_portfolio_enabled, name, False
             )
         except Exception:
             logging.exception("paper_disable failed")
@@ -1201,34 +1289,88 @@ def build_application(
             return
         name = context.args[0]
         try:
-            pf = await asyncio.to_thread(
-                paper_engine._store.fetch_portfolio_by_name, name
+            initial_capital = await asyncio.to_thread(
+                paper_engine.reset_portfolio, name
             )
-            if pf is None:
+            if initial_capital is None:
                 await update.message.reply_text(f"Portfolio '{name}' not found.")
                 return
-            await asyncio.to_thread(
-                paper_engine._store.reset_portfolio,
-                pf["id"],
-                pf["initial_capital"],
-            )
         except Exception:
             logging.exception("paper_reset failed")
             await update.message.reply_text("Failed to reset portfolio.")
             return
         await update.message.reply_text(
             f"🔄 Paper portfolio '{name}' reset to "
-            f"initial capital {pf['initial_capital']:,.0f}."
+            f"initial capital {initial_capital:,.0f}."
         )
+
+    def _build_paper_metrics(
+        name: str | None,
+    ) -> tuple[str, dict[str, list[tuple[str, float]]]]:
+        statuses = paper_engine.get_all_portfolios_status()
+        if name:
+            statuses = [s for s in statuses if s["portfolio"]["name"] == name]
+        if not statuses:
+            return "", {}
+        reports: list[str] = []
+        curves: dict[str, list[tuple[str, float]]] = {}
+        for status in statuses:
+            pf = status["portfolio"]
+            pf_name = pf["name"]
+            metrics = paper_engine.compute_metrics(pf_name)
+            curve = paper_engine.equity_curve(pf_name)
+            curves[pf_name] = curve
+            benchmark_return = None
+            if paper_market_data is not None and curve:
+                benchmark_return = paper_market_data.benchmark_return(
+                    pf["market"], date.fromisoformat(curve[0][0])
+                )
+            reports.append(
+                format_metrics(
+                    metrics,
+                    pf_name,
+                    pf["market"],
+                    portfolio_return=status["total_return_pct"],
+                    benchmark_return=benchmark_return,
+                )
+            )
+        return "\n\n".join(reports), curves
+
+    async def paper_metrics_cmd(
+        update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        if not (await _guard(config, update) and update.message):
+            return
+        name = context.args[0] if context.args else None
+        try:
+            report, curves = await asyncio.to_thread(_build_paper_metrics, name)
+            if not report:
+                message = (
+                    f"Portfolio '{name}' not found."
+                    if name
+                    else "No paper portfolios configured."
+                )
+                await update.message.reply_text(message)
+                return
+            png = await asyncio.to_thread(render_equity_curve, curves)
+        except Exception:
+            logging.exception("paper_metrics failed")
+            await update.message.reply_text("Paper metrics failed. See logs.")
+            return
+        for msg in split_messages(report):
+            await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        if png is not None:
+            await update.message.reply_photo(photo=png)
 
     app.add_handler(CommandHandler("paper_status", paper_status_cmd))
     app.add_handler(CommandHandler("paper_portfolios", paper_portfolios_cmd))
     app.add_handler(CommandHandler("paper_trades", paper_trades_cmd))
+    app.add_handler(CommandHandler("paper_metrics", paper_metrics_cmd))
     app.add_handler(CommandHandler("paper_enable", paper_enable_cmd))
     app.add_handler(CommandHandler("paper_disable", paper_disable_cmd))
     app.add_handler(CommandHandler("paper_reset", paper_reset_cmd))
 
-    app.add_handler(CallbackQueryHandler(on_callback, pattern=r"^(?:cv|c|d|w)\|"))
+    app.add_handler(CallbackQueryHandler(on_callback, pattern=r"^(?:cv|c|d|w|pb|rs)\|"))
     app.post_init = _post_init(
         config,
         screener_service,
@@ -1411,12 +1553,15 @@ def _schedule_paper_trading_jobs(
                 paper_engine.run_evening_signals, None, market
             )
             if market_reports:
-                pending_count = sum(len(r.actions) for r in market_reports)
-                if pending_count > 0:
+                pending_count = sum(r.pending_orders for r in market_reports)
+                notes = [note for report in market_reports for note in report.notes]
+                if pending_count > 0 or notes:
                     summary = (
                         f"📋 Paper Trading ({market.upper()}): "
                         f"{pending_count} pending orders created for tomorrow's fill."
                     )
+                    if notes:
+                        summary += "\n" + "\n".join(f"ℹ️ {note}" for note in notes)
                     for chat_id in targets:
                         try:
                             await context.bot.send_message(
@@ -1493,11 +1638,13 @@ def _schedule_paper_trading_jobs(
                 return
             # Gather trades from the past week
             weekly_trades: dict[str, list[dict]] = {}
+            curves: dict[str, list[tuple[str, float]]] = {}
             for status in statuses:
                 pf = status["portfolio"]
                 all_trades = await asyncio.to_thread(
-                    paper_engine._store.fetch_all_trades, pf["id"]
+                    paper_engine.get_all_trades, pf["name"]
                 )
+                all_trades = all_trades or []
                 week_ago = (
                     (datetime.now(ZoneInfo(config.timezone)) - timedelta(days=7))
                     .date()
@@ -1505,7 +1652,11 @@ def _schedule_paper_trading_jobs(
                 )
                 recent = [t for t in all_trades if t["exit_date"] >= week_ago]
                 weekly_trades[pf["name"]] = recent
+                curves[pf["name"]] = await asyncio.to_thread(
+                    paper_engine.equity_curve, pf["name"]
+                )
             report = format_weekly_report(statuses, weekly_trades)
+            png = await asyncio.to_thread(render_equity_curve, curves)
             for chat_id in targets:
                 for msg in split_messages(report):
                     try:
@@ -1517,6 +1668,13 @@ def _schedule_paper_trading_jobs(
                     except Exception:
                         logging.exception(
                             "failed to send paper weekly summary to %s", chat_id
+                        )
+                if png is not None:
+                    try:
+                        await context.bot.send_photo(chat_id=chat_id, photo=png)
+                    except Exception:
+                        logging.exception(
+                            "failed to send paper weekly equity curve to %s", chat_id
                         )
         except Exception as exc:
             logging.exception("paper weekly summary failed")

@@ -170,3 +170,25 @@ class TestFormatMetrics:
         assert "60.0%" in text
         assert "1.80" in text
         assert "10" in text
+
+    def test_benchmark_comparison(self) -> None:
+        metrics = {
+            "trade_count": 1,
+            "hit_rate": 100.0,
+            "total_pnl": 5000,
+            "avg_return_pct": 5.0,
+            "best_trade": 5.0,
+            "worst_trade": 5.0,
+            "profit_factor": float("inf"),
+            "avg_days_held": 4.0,
+            "winning_trades": 1,
+            "losing_trades": 0,
+        }
+        text = format_metrics(
+            metrics,
+            "test",
+            "india",
+            portfolio_return=5.0,
+            benchmark_return=2.0,
+        )
+        assert "Portfolio vs NIFTY: +5.00% vs +2.00%" in text

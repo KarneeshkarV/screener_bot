@@ -167,6 +167,7 @@ def test_load_config_without_yaml_uses_defaults(monkeypatch, tmp_path) -> None:
     assert config.timezone == "Asia/Kolkata"
     assert config.scheduled_screener == config_module.DEFAULT_SCHEDULED_SCREENER
     assert config.alerts == config_module.DEFAULT_ALERTS
+    assert config.paper == config_module.DEFAULT_PAPER
     assert config.rulesets == config_module.DEFAULT_RULESETS
     assert config.technical_snapshot == config_module.DEFAULT_TECHNICAL_SNAPSHOT
 
@@ -222,6 +223,18 @@ def test_yaml_partial_section_keeps_default_for_omitted_keys(
     assert config.alerts.volume_spike_multiple == 2.0
     assert config.scheduled_screener == config_module.DEFAULT_SCHEDULED_SCREENER
     assert config.timezone == "Asia/Kolkata"
+
+
+def test_yaml_can_disable_paper_regime_gate(monkeypatch, tmp_path) -> None:
+    _patch_turso(monkeypatch)
+    yaml_path = tmp_path / "bot.yaml"
+    yaml_path.write_text(
+        "paper:\n  regime_gate: false\n  blocked_regimes: [bear, pullback]\n",
+        encoding="utf-8",
+    )
+    config = load_config(yaml_path=yaml_path)
+    assert config.paper.regime_gate is False
+    assert config.paper.blocked_regimes == ["bear", "pullback"]
 
 
 def test_yaml_rulesets_merge_with_defaults(monkeypatch, tmp_path) -> None:
@@ -343,6 +356,8 @@ def test_checked_in_example_matches_defaults() -> None:
     assert scheduled == config_module.DEFAULT_SCHEDULED_SCREENER
     alerts = AlertsConfig.model_validate(raw["alerts"])
     assert alerts == config_module.DEFAULT_ALERTS
+    paper = config_module.PaperConfig.model_validate(raw["paper"])
+    assert paper == config_module.DEFAULT_PAPER
     rulesets = {
         name: config_module.Ruleset.model_validate(spec)
         for name, spec in raw["rulesets"].items()
