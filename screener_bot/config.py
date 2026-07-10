@@ -1,18 +1,22 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal, TypeVar
 
 from pathlib import Path
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from . import portfolio_store
 
 
 Market = Literal["india", "us"]
+
+# In-process screen kinds run directly against the ``screener`` library instead
+# of shelling out to the CLI. ``None`` keeps the legacy subprocess+CSV path.
+ScreenerKind = Literal["screen", "garp", "promoter_buys"]
 
 
 class TelegramConfig(BaseModel):
@@ -62,7 +66,24 @@ class TechnicalSnapshotConfig(BaseModel):
 
 class ScreenerCommandConfig(BaseModel):
     label: str
-    command: list[str]
+    # When ``kind`` is set the screen runs in-process via the screener library
+    # and ``command`` is ignored; otherwise ``command`` is executed as a
+    # subprocess and its CSV stdout parsed (legacy fallback path).
+    command: list[str] = Field(default_factory=list)
+    kind: ScreenerKind | None = None
+    market: Market | None = None
+    # ``screen`` criteria (e.g. ["ema"]); ignored by other kinds.
+    criteria: list[str] = Field(default_factory=list)
+    limit: int = 30
+    # ``garp``/``promoter_buys`` universe size fetched before enrichment.
+    universe_size: int = 200
+    workers: int = 8
+    cache_ttl: str = "15m"
+    # ``promoter_buys`` tuning.
+    min_change_pct: float = 0.0
+    min_yf_net_pct: float | None = None
+    require_both: bool = False
+    min_market_cap: float | None = None
 
     @field_validator("label")
     @classmethod
@@ -72,18 +93,29 @@ class ScreenerCommandConfig(BaseModel):
             raise ValueError("must not be empty")
         return value
 
-    @field_validator("command")
+    @field_validator("limit", "universe_size", "workers")
     @classmethod
-    def command_not_empty(cls, value: list[str]) -> list[str]:
-        if not value:
-            raise ValueError("must contain at least one argument")
+    def positive_counts(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("must be positive")
         return value
+
+    @model_validator(mode="after")
+    def _validate_spec(self) -> ScreenerCommandConfig:
+        if self.kind is None:
+            if not self.command:
+                raise ValueError(
+                    "command must contain at least one argument when kind is unset"
+                )
+        elif self.market is None:
+            raise ValueError("market is required when kind is set")
+        return self
 
 
 class ScheduledScreenerConfig(BaseModel):
     enabled: bool = False
     times: list[str] = Field(default_factory=list)
-    working_directory: str = "/home/karneeshkar/Desktop/personal/screener"
+    working_directory: str = "."
     chat_ids: list[int] = Field(default_factory=list)
     timeout_seconds: int = 300
     commands: list[ScreenerCommandConfig] = Field(default_factory=list)
@@ -114,6 +146,7 @@ class AlertsConfig(BaseModel):
     near_high_pct: float = 15.0
     near_stop_pct: float = 3.0
     volume_spike_multiple: float = 2.0
+    volume_z_threshold: float = 2.0
     chat_ids: list[int] = Field(default_factory=list)
 
     @field_validator("interval_minutes")
@@ -130,7 +163,7 @@ class AlertsConfig(BaseModel):
             raise ValueError("must be between 0 and 100")
         return value
 
-    @field_validator("volume_spike_multiple")
+    @field_validator("volume_spike_multiple", "volume_z_threshold")
     @classmethod
     def positive_multiple(cls, value: float) -> float:
         if value <= 0:
@@ -174,6 +207,37 @@ class PaperTradingConfig(BaseModel):
     portfolios: dict[str, PaperPortfolioConfig] = Field(default_factory=dict)
 
 
+class ResilienceConfig(BaseModel):
+    """Retry + circuit-breaker knobs for the yfinance price fetch path.
+
+    Transient failures retry with exponential backoff; once ``failure_threshold``
+    consecutive failures trip the breaker, fetches fail fast (returning a data
+    gap, never a signal) until ``cooldown_seconds`` elapses.
+    """
+
+    retry_attempts: int = Field(default=3, ge=1)
+    retry_base_delay: float = Field(default=0.5, ge=0.0)
+    retry_max_delay: float = Field(default=8.0, ge=0.0)
+    failure_threshold: int = Field(default=5, ge=1)
+    cooldown_seconds: float = Field(default=60.0, ge=0.0)
+
+
+class PaperConfig(BaseModel):
+    """Runtime controls for paper-trading entry decisions."""
+
+    regime_gate: bool = True
+    blocked_regimes: list[str] = Field(default_factory=lambda: ["bear"])
+
+    @field_validator("blocked_regimes")
+    @classmethod
+    def valid_regimes(cls, value: list[str]) -> list[str]:
+        allowed = {"bull", "pullback", "bear", "unknown"}
+        normalized = [item.strip().lower() for item in value]
+        if any(item not in allowed for item in normalized):
+            raise ValueError("blocked_regimes must contain valid trend regimes")
+        return normalized
+
+
 class BotConfig(BaseModel):
     timezone: str = "Asia/Kolkata"
     telegram: TelegramConfig
@@ -186,7 +250,9 @@ class BotConfig(BaseModel):
         default_factory=ScheduledScreenerConfig
     )
     alerts: AlertsConfig = Field(default_factory=AlertsConfig)
+    paper: PaperConfig = Field(default_factory=PaperConfig)
     paper_trading: PaperTradingConfig = Field(default_factory=PaperTradingConfig)
+    resilience: ResilienceConfig = Field(default_factory=ResilienceConfig)
 
     @field_validator("portfolio")
     @classmethod
@@ -226,83 +292,50 @@ DEFAULT_SCHEDULED_SCREENER = ScheduledScreenerConfig(
     commands=[
         ScreenerCommandConfig(
             label="India EMA",
-            command=[
-                "uv",
-                "run",
-                "screener",
-                "screen",
-                "-m",
-                "india",
-                "-c",
-                "ema",
-                "-n",
-                "30",
-                "--csv",
-            ],
+            kind="screen",
+            market="india",
+            criteria=["ema"],
+            limit=30,
         ),
         ScreenerCommandConfig(
             label="US EMA",
-            command=[
-                "uv",
-                "run",
-                "screener",
-                "screen",
-                "-m",
-                "us",
-                "-c",
-                "ema",
-                "-n",
-                "30",
-                "--csv",
-            ],
+            kind="screen",
+            market="us",
+            criteria=["ema"],
+            limit=30,
         ),
         ScreenerCommandConfig(
             label="India GARP",
-            command=[
-                "uv",
-                "run",
-                "screener",
-                "garp",
-                "-m",
-                "india",
-                "-n",
-                "30",
-                "--csv",
-            ],
+            kind="garp",
+            market="india",
+            limit=30,
+            universe_size=200,
+            workers=8,
         ),
         ScreenerCommandConfig(
             label="US GARP",
-            command=["uv", "run", "screener", "garp", "-m", "us", "-n", "30", "--csv"],
+            kind="garp",
+            market="us",
+            limit=30,
+            universe_size=200,
+            workers=8,
         ),
         ScreenerCommandConfig(
             label="India Promoter Holding Change",
-            command=[
-                "uv",
-                "run",
-                "screener",
-                "promoter-buys",
-                "-m",
-                "india",
-                "--min-change",
-                "0",
-                "-n",
-                "30",
-                "--csv",
-            ],
+            kind="promoter_buys",
+            market="india",
+            limit=30,
+            universe_size=200,
+            workers=10,
+            min_change_pct=0.0,
         ),
         ScreenerCommandConfig(
             label="US Insider Holding Change",
-            command=[
-                "uv",
-                "run",
-                "screener",
-                "promoter-buys",
-                "-m",
-                "us",
-                "-n",
-                "30",
-                "--csv",
-            ],
+            kind="promoter_buys",
+            market="us",
+            limit=30,
+            universe_size=200,
+            workers=10,
         ),
     ],
 )
@@ -313,7 +346,12 @@ DEFAULT_ALERTS = AlertsConfig(
     near_high_pct=15.0,
     near_stop_pct=3.0,
     volume_spike_multiple=2.0,
+    volume_z_threshold=2.0,
 )
+
+DEFAULT_PAPER = PaperConfig()
+
+DEFAULT_RESILIENCE = ResilienceConfig()
 
 DEFAULT_RULESETS: dict[str, Ruleset] = {
     "swing_momentum": Ruleset(
@@ -369,23 +407,72 @@ def load_paper_trading_config(
     return PaperTradingConfig(portfolios=portfolios)
 
 
-def load_config(settings: EnvSettings | None = None) -> BotConfig:
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+
+def _load_bot_yaml(yaml_path: Path) -> dict[str, Any]:
+    """Read optional YAML overrides; absence yields no overrides.
+
+    A malformed file (non-mapping top level, invalid YAML) raises so startup
+    fails fast rather than silently running with the wrong configuration.
+    """
+    if not yaml_path.exists():
+        return {}
+    raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{yaml_path} must contain a mapping at the top level")
+    return raw
+
+
+def _merge_model(default: _ModelT, override: object) -> _ModelT:
+    """Overlay YAML values onto a default model; omitted keys keep defaults."""
+    if not override:
+        return default
+    if not isinstance(override, dict):
+        raise ValueError(f"expected a mapping, got {type(override).__name__}")
+    data = default.model_dump()
+    data.update(override)
+    return type(default).model_validate(data)
+
+
+def _merge_rulesets(override: object) -> dict[str, Ruleset]:
+    merged = dict(DEFAULT_RULESETS)
+    if not override:
+        return merged
+    if not isinstance(override, dict):
+        raise ValueError(f"rulesets must be a mapping, got {type(override).__name__}")
+    for name, raw in override.items():
+        merged[str(name)] = Ruleset.model_validate(raw)
+    return merged
+
+
+def load_config(
+    settings: EnvSettings | None = None,
+    yaml_path: Path = Path("config/bot.yaml"),
+) -> BotConfig:
     load_dotenv()
     settings = settings or load_settings()
     portfolio = _fetch_portfolio_items()
     paper_trading = load_paper_trading_config()
+    overrides = _load_bot_yaml(yaml_path)
     return BotConfig(
-        timezone=DEFAULT_TIMEZONE,
+        timezone=overrides.get("timezone") or DEFAULT_TIMEZONE,
         telegram=TelegramConfig(
             allowed_chat_ids=settings.chat_ids(),
             admin_chat_id=settings.telegram_admin_chat_id,
         ),
         portfolio=portfolio,
-        rulesets=DEFAULT_RULESETS,
-        technical_snapshot=DEFAULT_TECHNICAL_SNAPSHOT,
-        scheduled_screener=DEFAULT_SCHEDULED_SCREENER,
-        alerts=DEFAULT_ALERTS,
+        rulesets=_merge_rulesets(overrides.get("rulesets")),
+        technical_snapshot=_merge_model(
+            DEFAULT_TECHNICAL_SNAPSHOT, overrides.get("technical_snapshot")
+        ),
+        scheduled_screener=_merge_model(
+            DEFAULT_SCHEDULED_SCREENER, overrides.get("scheduled_screener")
+        ),
+        alerts=_merge_model(DEFAULT_ALERTS, overrides.get("alerts")),
+        paper=_merge_model(DEFAULT_PAPER, overrides.get("paper")),
         paper_trading=paper_trading,
+        resilience=_merge_model(DEFAULT_RESILIENCE, overrides.get("resilience")),
     )
 
 

@@ -19,6 +19,8 @@ from screener_bot.bot import (
     _authorized,
     _guard,
     _holdings_keyboard,
+    _job_status_report,
+    _regime_banner,
     _register_commands,
     _schedule_alert_jobs,
     _schedule_portfolio_refresh_jobs,
@@ -31,6 +33,7 @@ from screener_bot.bot import (
 from screener_bot.config import BotConfig, EnvSettings, PortfolioItem
 from screener_bot.scheduled_screener import ScheduledScreenerService
 from screener_bot.technical import DetailStatus, RuleStatus, TechnicalStatus
+from screener_bot.watchdog import JobWatchdog
 
 
 # --- config / stub services ------------------------------------------------
@@ -94,17 +97,111 @@ class StubScreener:
 
 
 class StubAlert:
-    def __init__(self, *, report=None, raises=False):
+    def __init__(self, *, report=None, watch_report=None, raises=False):
         self.report = report
+        self.watch_report = watch_report
         self.raises = raises
+        self.last_changed: list[tuple[str, str]] = []
+        self.watchlist_calls: list = []
 
     def evaluate(self):
         if self.raises:
             raise RuntimeError("boom")
+        self.last_changed = [("AAPL", "us")] if self.report else []
         return self.report
+
+    def evaluate_watchlist(self, items):
+        self.watchlist_calls.append(list(items))
+        if self.raises:
+            raise RuntimeError("boom")
+        self.last_changed = [("TSLA", "us")] if self.watch_report else []
+        return self.watch_report
 
     def chat_ids(self):
         return [1]
+
+
+class StubWatchlist:
+    def __init__(self, *, entries=None, raises=False):
+        self.entries = list(entries or [])
+        self.raises = raises
+        self.add_calls: list = []
+        self.remove_calls: list = []
+
+    def list_entries(self):
+        if self.raises:
+            raise RuntimeError("boom")
+        return list(self.entries)
+
+    def add(self, symbol, market):
+        self.add_calls.append((symbol, market))
+        if self.raises:
+            raise RuntimeError("boom")
+        if any(e["symbol"] == symbol for e in self.entries):
+            return False
+        self.entries.append({"symbol": symbol, "market": market})
+        return True
+
+    def remove(self, symbol):
+        self.remove_calls.append(symbol)
+        if self.raises:
+            raise RuntimeError("boom")
+        kept = [e for e in self.entries if e["symbol"] != symbol]
+        changed = len(kept) != len(self.entries)
+        self.entries = kept
+        return changed
+
+
+class StubPaper:
+    def __init__(self, *, buy=None, raised=None, open_positions=None):
+        self.buy = buy or {
+            "ok": True,
+            "portfolio": "us-paper",
+            "price": 190.0,
+        }
+        self.raised = raised or {"ok": True, "old_stop": 180.0, "new_stop": 190.0}
+        self.open_positions = set(open_positions or [])
+        self.buy_calls: list[tuple[str, str]] = []
+        self.raise_calls: list[tuple[str, str]] = []
+
+    def configure_regime_gate(self, provider, *, enabled, blocked_regimes):
+        return None
+
+    def open_symbols(self):
+        return self.open_positions
+
+    def place_entry_order(self, symbol, market):
+        self.buy_calls.append((symbol, market))
+        return self.buy
+
+    def raise_stop(self, symbol, market):
+        self.raise_calls.append((symbol, market))
+        return self.raised
+
+    def get_all_portfolios_status(self):
+        return [
+            {
+                "portfolio": {"name": "us-paper", "market": "us"},
+                "total_return_pct": 12.0,
+            }
+        ]
+
+    def compute_metrics(self, name):
+        return {
+            "trade_count": 1,
+            "winning_trades": 1,
+            "losing_trades": 0,
+            "hit_rate": 100.0,
+            "total_pnl": 1200.0,
+            "avg_return_pct": 12.0,
+            "best_trade": 12.0,
+            "worst_trade": 12.0,
+            "profit_factor": float("inf"),
+            "avg_days_held": 4.0,
+        }
+
+    def equity_curve(self, name):
+        return [("2025-01-01", 10_000.0), ("2025-01-05", 11_200.0)]
 
 
 class StubRepo:
@@ -122,8 +219,59 @@ def _settings(token="123:ABC") -> EnvSettings:
     return EnvSettings(telegram_bot_token=token)
 
 
+class StubInsights:
+    def __init__(self, *, card=None, seasonality=None, event=None, raises=False):
+        self.card = card
+        self.seasonality_report = seasonality
+        self.event = event
+        self.raises = raises
+        self.calls: list[tuple] = []
+
+    def conviction(self, symbol, market):
+        self.calls.append(("conviction", symbol, market))
+        if self.raises:
+            raise RuntimeError("boom")
+        return self.card
+
+    def seasonality(self, symbol, market):
+        self.calls.append(("seasonality", symbol, market))
+        if self.raises:
+            raise RuntimeError("boom")
+        return symbol, self.seasonality_report
+
+    def unusual_volume(self, symbol, market):
+        self.calls.append(("uvol", symbol, market))
+        if self.raises:
+            raise RuntimeError("boom")
+        return symbol, self.event
+
+
+class StubMarketData:
+    def __init__(self, summaries=None, raises=False):
+        self.summaries = summaries or {}
+        self.raises = raises
+
+    def regime(self, market):
+        return None
+
+    def regime_summary(self, market):
+        if self.raises:
+            raise RuntimeError("boom")
+        return self.summaries.get(market)
+
+
 def _build(
-    *, config=None, technical=None, ownership=None, screener=None, alert=None, repo=None
+    *,
+    config=None,
+    technical=None,
+    ownership=None,
+    screener=None,
+    alert=None,
+    insights=None,
+    watchlist=None,
+    paper=None,
+    market_data=None,
+    repo=None,
 ):
     return build_application(
         _settings(),
@@ -133,6 +281,10 @@ def _build(
         screener or StubScreener(),
         alert or StubAlert(),
         repo or StubRepo(),
+        paper_engine=paper or StubPaper(),
+        insights_service=insights or StubInsights(),
+        watchlist_store=watchlist or StubWatchlist(),
+        paper_market_data=market_data,
     )
 
 
@@ -242,6 +394,11 @@ def test_holdings_keyboard_groups_into_rows_of_three() -> None:
 def test_build_application_requires_token() -> None:
     with pytest.raises(RuntimeError):
         build_application(SimpleNamespace(telegram_bot_token=""), _config())
+
+
+def test_bot_never_reaches_into_paper_store() -> None:
+    source = (botmod.__file__ and open(botmod.__file__, encoding="utf-8").read()) or ""
+    assert "paper_engine._store" not in source
 
 
 def test_build_application_constructs_default_services(monkeypatch) -> None:
@@ -874,3 +1031,865 @@ def test_scheduled_alert_check_with_no_report(monkeypatch) -> None:
     actx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
     run(alert_job.callback(actx))
     actx.bot.send_message.assert_not_awaited()
+
+
+# --- conviction / seasonality / uvol / chart / size --------------------------
+
+
+def _conviction_card():
+    from datetime import date
+
+    from screener.conviction import ConvictionCard, PillarResult
+
+    return ConvictionCard(
+        symbol="AAPL",
+        market="us",
+        as_of=date(2026, 7, 9),
+        composite=68.4,
+        pillars=[
+            PillarResult(
+                name="trend", score=80.0, evidence="EMA stack 4/4", status="ok"
+            ),
+            PillarResult(name="risk", status="skipped", reason="no pledge data"),
+        ],
+    )
+
+
+def _seasonality_report():
+    from datetime import date
+
+    from screener.seasonality import GroupStats, SeasonalityReport
+
+    stats = GroupStats(
+        label="Jan",
+        count=5,
+        mean=0.021,
+        median=0.015,
+        win_rate=0.8,
+        best=0.1,
+        worst=-0.05,
+    )
+    return SeasonalityReport(
+        ticker="AAPL",
+        start=date(2016, 1, 4),
+        end=date(2026, 7, 9),
+        monthly=[stats],
+        turn_of_month=[],
+        day_of_week=[],
+    )
+
+
+def _uvol_event():
+    from datetime import date
+
+    from screener.unusual_volume.detector import Event
+
+    return Event(
+        symbol="AAPL",
+        date=date(2026, 7, 9),
+        close=190.0,
+        pct_change=2.5,
+        volume=9_000_000.0,
+        avg_volume_20d=3_000_000.0,
+        rvol=3.0,
+        rvol_5d=2.8,
+        rvol_50d=2.5,
+        rvol_90d=2.2,
+        z_score=3.4,
+        pct_rank_252d=0.99,
+        direction="BUYING",
+        strength="HIGH",
+    )
+
+
+def test_new_commands_are_registered() -> None:
+    for fragment in ("/conviction", "/seasonality", "/uvol", "/chart", "/size"):
+        assert fragment in HELP_TEXT
+    names = {command.command for command in BOT_COMMANDS}
+    assert {"conviction", "seasonality", "uvol", "chart", "size"} <= names
+    app = _build()
+    for command in ("conviction", "seasonality", "uvol", "chart", "size"):
+        assert handler(app, command) is not None
+
+
+def test_conviction_usage_without_args() -> None:
+    app = _build()
+    update = make_update()
+    run(handler(app, "conviction")(update, make_context()))
+    assert "Usage: /conviction" in texts(update.message)[0]
+
+
+def test_conviction_rejects_unknown_token() -> None:
+    insights = StubInsights(card=_conviction_card())
+    app = _build(insights=insights)
+    update = make_update()
+    run(handler(app, "conviction")(update, make_context(args=["AAPL", "bogus"])))
+    assert "Usage: /conviction" in texts(update.message)[0]
+    assert insights.calls == []
+
+
+def test_conviction_sends_card() -> None:
+    insights = StubInsights(card=_conviction_card())
+    app = _build(insights=insights)
+    update = make_update()
+    run(handler(app, "conviction")(update, make_context(args=["aapl"])))
+    sent = texts(update.message)
+    assert sent[0] == "Computing conviction for AAPL..."
+    assert insights.calls == [("conviction", "AAPL", "us")]
+    body = "\n".join(sent[1:])
+    assert "Composite: 68.4/100" in body
+    assert "skipped: no pledge data" in body
+
+
+def test_conviction_market_token_overrides_inference() -> None:
+    insights = StubInsights(card=_conviction_card())
+    app = _build(insights=insights)
+    update = make_update()
+    run(handler(app, "conviction")(update, make_context(args=["TCS", "india"])))
+    assert insights.calls == [("conviction", "TCS", "india")]
+
+
+def test_conviction_failure_reports_error() -> None:
+    app = _build(insights=StubInsights(raises=True))
+    update = make_update()
+    run(handler(app, "conviction")(update, make_context(args=["AAPL"])))
+    assert "Conviction check failed. See logs." in texts(update.message)
+
+
+def test_seasonality_sends_report() -> None:
+    insights = StubInsights(seasonality=_seasonality_report())
+    app = _build(insights=insights)
+    update = make_update()
+    run(handler(app, "seasonality")(update, make_context(args=["AAPL"])))
+    sent = texts(update.message)
+    assert sent[0] == "Computing seasonality for AAPL..."
+    body = "\n".join(sent[1:])
+    assert "Seasonality — AAPL" in body
+    assert "Jan" in body
+
+
+def test_seasonality_usage_and_no_data() -> None:
+    app = _build(insights=StubInsights(seasonality=None))
+    update = make_update()
+    run(handler(app, "seasonality")(update, make_context()))
+    assert "Usage: /seasonality" in texts(update.message)[0]
+
+    update = make_update()
+    run(handler(app, "seasonality")(update, make_context(args=["AAPL"])))
+    assert "No price data available for AAPL." in texts(update.message)
+
+
+def test_seasonality_failure_reports_error() -> None:
+    app = _build(insights=StubInsights(raises=True))
+    update = make_update()
+    run(handler(app, "seasonality")(update, make_context(args=["AAPL"])))
+    assert "Seasonality check failed. See logs." in texts(update.message)
+
+
+def test_uvol_sends_reading() -> None:
+    insights = StubInsights(event=_uvol_event())
+    app = _build(insights=insights)
+    update = make_update()
+    run(handler(app, "uvol")(update, make_context(args=["aapl", "us"])))
+    sent = texts(update.message)
+    assert sent[0] == "Checking volume for AAPL..."
+    assert insights.calls == [("uvol", "AAPL", "us")]
+    body = "\n".join(sent[1:])
+    assert "RVOL 20d:" in body and "3.0×" in body
+    assert "Z-score 90d:</b> 3.4" in body
+    assert "BUYING" in body
+
+
+def test_uvol_without_event_and_usage() -> None:
+    app = _build(insights=StubInsights(event=None))
+    update = make_update()
+    run(handler(app, "uvol")(update, make_context(args=["AAPL"])))
+    assert any("No volume reading available" in t for t in texts(update.message))
+
+    update = make_update()
+    run(handler(app, "uvol")(update, make_context()))
+    assert "Usage: /uvol" in texts(update.message)[0]
+
+
+def test_uvol_failure_reports_error() -> None:
+    app = _build(insights=StubInsights(raises=True))
+    update = make_update()
+    run(handler(app, "uvol")(update, make_context(args=["AAPL"])))
+    assert "Volume check failed. See logs." in texts(update.message)
+
+
+def test_chart_command_renders_default_period(monkeypatch) -> None:
+    captured = {}
+
+    def fake_render(bars, symbol, lookback=180):
+        captured["symbol"] = symbol
+        captured["lookback"] = lookback
+        return b"PNGDATA"
+
+    monkeypatch.setattr(botmod, "render_price_chart", fake_render)
+    app = _build(technical=StubTechnical(bars=("us", "AAPL", _chart_bars())))
+    update = make_update()
+    run(handler(app, "chart")(update, make_context(args=["aapl"])))
+    assert texts(update.message)[0] == "Rendering 6m chart for AAPL..."
+    assert captured == {"symbol": "AAPL", "lookback": 126}
+    update.message.reply_photo.assert_awaited_once()
+
+
+def test_chart_command_period_and_market_tokens(monkeypatch) -> None:
+    captured = {}
+
+    def fake_render(bars, symbol, lookback=180):
+        captured["lookback"] = lookback
+        return b"PNGDATA"
+
+    monkeypatch.setattr(botmod, "render_price_chart", fake_render)
+    app = _build(technical=StubTechnical(bars=("india", "TCS.NS", _chart_bars())))
+    update = make_update()
+    run(handler(app, "chart")(update, make_context(args=["TCS", "3m", "india"])))
+    assert captured["lookback"] == 63
+    update.message.reply_photo.assert_awaited_once()
+
+
+def test_chart_command_usage_and_bad_token() -> None:
+    app = _build()
+    update = make_update()
+    run(handler(app, "chart")(update, make_context()))
+    assert "Usage: /chart" in texts(update.message)[0]
+
+    update = make_update()
+    run(handler(app, "chart")(update, make_context(args=["AAPL", "2w"])))
+    assert "Usage: /chart" in texts(update.message)[0]
+
+
+def test_chart_command_no_data() -> None:
+    app = _build(technical=StubTechnical(bars=(None, None, None)))
+    update = make_update()
+    run(handler(app, "chart")(update, make_context(args=["AAPL"])))
+    assert "No price data available for AAPL." in texts(update.message)
+
+
+def test_chart_command_render_failure(monkeypatch) -> None:
+    def boom(bars, symbol, lookback=180):
+        raise RuntimeError("render fail")
+
+    monkeypatch.setattr(botmod, "render_price_chart", boom)
+    app = _build(technical=StubTechnical(bars=("us", "AAPL", _chart_bars())))
+    update = make_update()
+    run(handler(app, "chart")(update, make_context(args=["AAPL"])))
+    assert "Chart failed. See logs." in texts(update.message)
+
+
+def test_chart_command_send_failure(monkeypatch) -> None:
+    monkeypatch.setattr(botmod, "render_price_chart", lambda *a, **k: b"PNG")
+    app = _build(technical=StubTechnical(bars=("us", "AAPL", _chart_bars())))
+    update = make_update()
+    update.message.reply_photo.side_effect = RuntimeError("send fail")
+    run(handler(app, "chart")(update, make_context(args=["AAPL"])))
+    assert "Chart failed. See logs." in texts(update.message)
+
+
+def test_size_command_happy_path() -> None:
+    detail = DetailStatus(symbol="AAPL", market="us", close=100.0, atr14=2.5)
+    app = _build(technical=StubTechnical(detail=detail))
+    update = make_update()
+    run(handler(app, "size")(update, make_context(args=["aapl", "90"])))
+    sent = texts(update.message)
+    assert sent[0] == "Sizing AAPL..."
+    body = "\n".join(sent[1:])
+    assert "Shares:</b> 1,000" in body
+    assert "(10.0% of capital)" in body
+    assert "ATR 14:" in body
+
+
+def test_size_command_custom_risk_and_capital() -> None:
+    detail = DetailStatus(symbol="AAPL", market="us", close=100.0)
+    app = _build(technical=StubTechnical(detail=detail))
+    update = make_update()
+    run(
+        handler(app, "size")(
+            update, make_context(args=["AAPL", "95", "risk=2", "capital=50000"])
+        )
+    )
+    body = "\n".join(texts(update.message)[1:])
+    # budget 1,000 / risk-per-share 5 -> 200 shares
+    assert "Shares:</b> 200" in body
+
+
+def test_size_command_validation() -> None:
+    detail = DetailStatus(symbol="AAPL", market="us", close=100.0)
+    app = _build(technical=StubTechnical(detail=detail))
+
+    update = make_update()
+    run(handler(app, "size")(update, make_context(args=["AAPL"])))
+    assert "Usage: /size" in texts(update.message)[0]
+
+    update = make_update()
+    run(handler(app, "size")(update, make_context(args=["AAPL", "-5"])))
+    assert "STOP must be a positive number." in texts(update.message)
+
+    update = make_update()
+    run(handler(app, "size")(update, make_context(args=["AAPL", "90", "risk=0"])))
+    assert "risk must be a positive percent below 100." in texts(update.message)
+
+    update = make_update()
+    run(handler(app, "size")(update, make_context(args=["AAPL", "90", "capital=x"])))
+    assert "capital must be a positive number." in texts(update.message)
+
+    update = make_update()
+    run(handler(app, "size")(update, make_context(args=["AAPL", "90", "bogus"])))
+    assert "Usage: /size" in texts(update.message)[0]
+
+    update = make_update()
+    run(handler(app, "size")(update, make_context(args=["AAPL", "120"])))
+    assert any(
+        "STOP must be below the current price" in t for t in texts(update.message)
+    )
+
+
+def test_size_command_no_price_data() -> None:
+    detail = DetailStatus(symbol="AAPL", error="No price data available")
+    app = _build(technical=StubTechnical(detail=detail))
+    update = make_update()
+    run(handler(app, "size")(update, make_context(args=["AAPL", "90"])))
+    assert "No price data available for AAPL." in texts(update.message)
+
+
+def test_size_command_failure_reports_error() -> None:
+    app = _build(technical=StubTechnical(raises=True))
+    update = make_update()
+    run(handler(app, "size")(update, make_context(args=["AAPL", "90"])))
+    assert "Position sizing failed. See logs." in texts(update.message)
+
+
+# --- watchlist commands ------------------------------------------------------
+
+
+def test_watchlist_commands_are_registered() -> None:
+    for fragment in ("/watch", "/unwatch", "/watchlist"):
+        assert fragment in HELP_TEXT
+    names = {command.command for command in BOT_COMMANDS}
+    assert {"watch", "unwatch", "watchlist"} <= names
+    app = _build()
+    for command in ("watch", "unwatch", "watchlist"):
+        assert handler(app, command) is not None
+
+
+def test_paper_metrics_command_formats_benchmark_line(monkeypatch) -> None:
+    class Fetcher:
+        def fetch(self, tickers, start, end):
+            index = pd.date_range("2025-01-01", periods=2)
+            return {tickers[0]: pd.DataFrame({"close": [100.0, 110.0]}, index=index)}
+
+    technical = StubTechnical()
+    technical.price_fetcher = Fetcher()
+    monkeypatch.setattr(botmod, "render_equity_curve", lambda curves: None)
+    app = _build(technical=technical, paper=StubPaper())
+    update = make_update()
+    run(handler(app, "paper_metrics")(update, make_context(args=["us-paper"])))
+    body = "\n".join(texts(update.message))
+    assert "Portfolio vs S&amp;P 500: +12.00% vs +10.00%" in body
+
+
+def test_watch_adds_and_infers_market() -> None:
+    wl = StubWatchlist()
+    app = _build(watchlist=wl)
+    update = make_update()
+    run(handler(app, "watch")(update, make_context(args=["aapl"])))
+    assert wl.add_calls == [("AAPL", "us")]
+    assert "Watching AAPL (us)" in texts(update.message)[0]
+
+
+def test_watch_with_market_token() -> None:
+    wl = StubWatchlist()
+    app = _build(watchlist=wl)
+    update = make_update()
+    run(handler(app, "watch")(update, make_context(args=["tcs", "india"])))
+    assert wl.add_calls == [("TCS", "india")]
+
+
+def test_watch_duplicate_is_reported() -> None:
+    wl = StubWatchlist(entries=[{"symbol": "AAPL", "market": "us"}])
+    app = _build(watchlist=wl)
+    update = make_update()
+    run(handler(app, "watch")(update, make_context(args=["AAPL"])))
+    assert "already on the watchlist" in texts(update.message)[0]
+
+
+def test_watch_usage_and_bad_token() -> None:
+    app = _build()
+    update = make_update()
+    run(handler(app, "watch")(update, make_context()))
+    assert "Usage: /watch" in texts(update.message)[0]
+
+    update = make_update()
+    run(handler(app, "watch")(update, make_context(args=["AAPL", "bogus"])))
+    assert "Usage: /watch" in texts(update.message)[0]
+
+
+def test_watch_reports_store_failure() -> None:
+    app = _build(watchlist=StubWatchlist(raises=True))
+    update = make_update()
+    run(handler(app, "watch")(update, make_context(args=["AAPL"])))
+    assert "Watchlist update failed. See logs." in texts(update.message)
+
+
+def test_watch_unauthorized() -> None:
+    wl = StubWatchlist()
+    app = _build(watchlist=wl)
+    update = make_update(chat_id=999)
+    run(handler(app, "watch")(update, make_context(args=["AAPL"])))
+    update.message.reply_text.assert_awaited_once_with("Unauthorized chat.")
+    assert wl.add_calls == []
+
+
+def test_unwatch_removes_present_symbol() -> None:
+    wl = StubWatchlist(entries=[{"symbol": "AAPL", "market": "us"}])
+    app = _build(watchlist=wl)
+    update = make_update()
+    run(handler(app, "unwatch")(update, make_context(args=["aapl"])))
+    assert wl.remove_calls == ["AAPL"]
+    assert "Removed AAPL" in texts(update.message)[0]
+
+
+def test_unwatch_absent_symbol() -> None:
+    app = _build(watchlist=StubWatchlist())
+    update = make_update()
+    run(handler(app, "unwatch")(update, make_context(args=["ZZZ"])))
+    assert "not on the watchlist" in texts(update.message)[0]
+
+
+def test_unwatch_usage_without_args() -> None:
+    app = _build()
+    update = make_update()
+    run(handler(app, "unwatch")(update, make_context()))
+    assert "Usage: /unwatch" in texts(update.message)[0]
+
+
+def test_watchlist_lists_one_line_quotes() -> None:
+    wl = StubWatchlist(entries=[{"symbol": "AAPL", "market": "us"}])
+    detail = DetailStatus(
+        symbol="AAPL", market="us", close=190.0, daily_change_pct=1.25
+    )
+    app = _build(watchlist=wl, technical=StubTechnical(detail=detail))
+    update = make_update()
+    run(handler(app, "watchlist")(update, make_context()))
+    sent = texts(update.message)
+    assert sent[0] == "Fetching watchlist..."
+    body = "\n".join(sent[1:])
+    assert "AAPL" in body and "190.00" in body and "+1.25%" in body
+
+
+def test_watchlist_empty_message() -> None:
+    app = _build(watchlist=StubWatchlist())
+    update = make_update()
+    run(handler(app, "watchlist")(update, make_context()))
+    assert any("Watchlist is empty" in t for t in texts(update.message))
+
+
+def test_watchlist_handles_missing_quote_data() -> None:
+    wl = StubWatchlist(entries=[{"symbol": "AAPL", "market": "us"}])
+    detail = DetailStatus(symbol="AAPL", market="us", error="No price data available")
+    app = _build(watchlist=wl, technical=StubTechnical(detail=detail))
+    update = make_update()
+    run(handler(app, "watchlist")(update, make_context()))
+    assert any("no data" in t for t in texts(update.message))
+
+
+def test_watchlist_reports_store_failure() -> None:
+    app = _build(watchlist=StubWatchlist(raises=True))
+    update = make_update()
+    run(handler(app, "watchlist")(update, make_context()))
+    assert "Watchlist check failed. See logs." in texts(update.message)
+
+
+# --- alert inline keyboards --------------------------------------------------
+
+
+def test_alerts_command_attaches_action_keyboard() -> None:
+    app = _build(alert=StubAlert(report="<b>Alerts</b> changed"))
+    update = make_update()
+    run(handler(app, "alerts")(update, make_context()))
+    markups = [
+        call.kwargs.get("reply_markup")
+        for call in update.message.reply_text.await_args_list
+    ]
+    assert any(markup is not None for markup in markups)
+
+
+def test_alerts_command_includes_watchlist_alerts() -> None:
+    alert = StubAlert(report=None, watch_report="<b>Watchlist</b> up")
+    wl = StubWatchlist(entries=[{"symbol": "TSLA", "market": "us"}])
+    app = _build(alert=alert, watchlist=wl)
+    update = make_update()
+    run(handler(app, "alerts")(update, make_context()))
+    sent = texts(update.message)
+    assert any("Watchlist" in t for t in sent)
+    assert alert.watchlist_calls  # evaluate_watchlist was invoked
+
+
+def test_alert_keyboard_caps_and_pairs_chart_detail() -> None:
+    changed = [(f"S{i}", "us") for i in range(10)]
+    rows = botmod._alert_keyboard(changed).inline_keyboard
+    assert len(rows) == botmod._ALERT_BUTTON_LIMIT
+    assert len(rows[0]) == 2
+    assert rows[0][0].callback_data.startswith("c|us|S0")
+    assert rows[0][1].callback_data.startswith("d|us|S0")
+
+
+def test_alert_keyboard_empty_is_none() -> None:
+    assert botmod._alert_keyboard([]) is None
+
+
+def test_alert_keyboard_adds_raise_stop_only_for_open_position() -> None:
+    rows = botmod._alert_keyboard(
+        [("AAPL", "us"), ("TSLA", "us")], {("AAPL", "us")}
+    ).inline_keyboard
+    assert len(rows[0]) == 3
+    assert rows[0][2].callback_data == "rs|us|AAPL"
+    assert len(rows[1]) == 2
+
+
+# --- screener delta keyboard -------------------------------------------------
+
+
+def test_screener_keyboard_caps_and_labels() -> None:
+    service = SimpleNamespace(last_added=[(f"SYM{i}", "us") for i in range(8)])
+    rows = botmod._screener_keyboard(service).inline_keyboard
+    assert len(rows) == botmod._SCREENER_BUTTON_LIMIT
+    assert rows[0][0].callback_data.startswith("w|us|SYM0")
+    assert rows[0][1].callback_data.startswith("cv|us|SYM0")
+    assert rows[0][2].callback_data.startswith("pb|us|SYM0")
+
+
+def test_screener_keyboard_none_when_empty() -> None:
+    assert botmod._screener_keyboard(SimpleNamespace(last_added=[])) is None
+    assert botmod._screener_keyboard(SimpleNamespace()) is None
+
+
+def test_callback_data_never_exceeds_64_bytes() -> None:
+    long_symbol = "NSE:" + "X" * 90
+    for action in ("c", "d", "w", "cv", "pb", "rs"):
+        data = botmod._callback_data(action, "india", long_symbol)
+        assert len(data.encode("utf-8")) <= 64
+
+
+# --- unified callback dispatcher ---------------------------------------------
+
+
+def test_callback_chart_path(monkeypatch) -> None:
+    monkeypatch.setattr(botmod, "render_price_chart", lambda *a, **k: b"PNGDATA")
+    app = _build(technical=StubTechnical(bars=("us", "AAPL", _chart_bars())))
+    update = make_update(callback_data="c|us|AAPL")
+    run(callback_handler(app)(update, make_context()))
+    update.callback_query.answer.assert_awaited()
+    update.callback_query.message.reply_photo.assert_awaited_once()
+
+
+def test_callback_chart_no_data() -> None:
+    app = _build(technical=StubTechnical(bars=(None, None, None)))
+    update = make_update(callback_data="c|us|AAPL")
+    run(callback_handler(app)(update, make_context()))
+    assert any(
+        "No price data available" in call.args[0]
+        for call in update.callback_query.message.reply_text.await_args_list
+    )
+
+
+def test_callback_conviction_path() -> None:
+    insights = StubInsights(card=_conviction_card())
+    app = _build(insights=insights)
+    update = make_update(callback_data="cv|us|AAPL")
+    run(callback_handler(app)(update, make_context()))
+    assert insights.calls == [("conviction", "AAPL", "us")]
+    assert update.callback_query.message.reply_text.await_count >= 1
+
+
+def test_callback_watch_path() -> None:
+    wl = StubWatchlist()
+    app = _build(watchlist=wl)
+    update = make_update(callback_data="w|us|AAPL")
+    run(callback_handler(app)(update, make_context()))
+    assert wl.add_calls == [("AAPL", "us")]
+    assert any(
+        "Watching AAPL" in call.args[0]
+        for call in update.callback_query.message.reply_text.await_args_list
+    )
+
+
+def test_callback_watch_infers_market_when_blank() -> None:
+    wl = StubWatchlist()
+    app = _build(watchlist=wl)
+    update = make_update(callback_data="w||NSE:TCS")
+    run(callback_handler(app)(update, make_context()))
+    assert wl.add_calls == [("NSE:TCS", "india")]
+
+
+def test_callback_paper_buy_success() -> None:
+    paper = StubPaper()
+    app = _build(paper=paper)
+    update = make_update(callback_data="pb|us|AAPL")
+    run(callback_handler(app)(update, make_context()))
+    assert paper.buy_calls == [("AAPL", "us")]
+    assert any(
+        "Paper buy queued" in text for text in texts(update.callback_query.message)
+    )
+
+
+def test_callback_raise_stop_success_and_no_position() -> None:
+    paper = StubPaper()
+    app = _build(paper=paper)
+    update = make_update(callback_data="rs|us|AAPL")
+    run(callback_handler(app)(update, make_context()))
+    assert paper.raise_calls == [("AAPL", "us")]
+    assert any(
+        "180.00 → 190.00" in text for text in texts(update.callback_query.message)
+    )
+
+    paper = StubPaper(raised={"ok": False, "reason": "No open paper position."})
+    app = _build(paper=paper)
+    update = make_update(callback_data="rs|us|AAPL")
+    run(callback_handler(app)(update, make_context()))
+    assert any(
+        "No open paper position" in text
+        for text in texts(update.callback_query.message)
+    )
+
+
+def test_callback_paper_actions_auth_reject_and_malformed() -> None:
+    paper = StubPaper()
+    app = _build(paper=paper)
+    update = make_update(chat_id=999, callback_data="pb|us|AAPL")
+    run(callback_handler(app)(update, make_context()))
+    update.callback_query.answer.assert_awaited_once_with(
+        "Unauthorized chat.", show_alert=True
+    )
+    assert paper.buy_calls == []
+
+    update = make_update(callback_data="rs|us")
+    run(callback_handler(app)(update, make_context()))
+    update.callback_query.answer.assert_awaited()
+    assert paper.raise_calls == []
+
+
+def test_callback_malformed_two_parts_ignored() -> None:
+    app = _build()
+    update = make_update(callback_data="c|us")
+    run(callback_handler(app)(update, make_context()))
+    update.callback_query.answer.assert_awaited()
+    update.callback_query.message.reply_text.assert_not_awaited()
+
+
+def test_callback_unknown_action_ignored() -> None:
+    app = _build()
+    update = make_update(callback_data="zz|us|AAPL")
+    run(callback_handler(app)(update, make_context()))
+    update.callback_query.answer.assert_awaited()
+    update.callback_query.message.reply_text.assert_not_awaited()
+
+
+def test_callback_empty_symbol_ignored() -> None:
+    app = _build()
+    update = make_update(callback_data="d|us|")
+    run(callback_handler(app)(update, make_context()))
+    update.callback_query.answer.assert_awaited()
+    update.callback_query.message.reply_text.assert_not_awaited()
+
+
+# --- job watchdog + /status job health ---------------------------------------
+
+
+def _fake_clock(start):
+    state = {"now": start}
+
+    def now():
+        return state["now"]
+
+    return state, now
+
+
+def test_job_status_report_states() -> None:
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo("Asia/Kolkata")
+    state, now = _fake_clock(datetime(2026, 7, 10, 12, 0, tzinfo=tz))
+    watchdog = JobWatchdog("Asia/Kolkata", now=now)
+
+    assert _job_status_report(watchdog) == "no scheduled jobs registered"
+
+    watchdog.register_interval("alerts", 3600)
+    watchdog.register_cron("portfolio", ["06:00"])
+    report = _job_status_report(watchdog)
+    assert "• alerts (every 60m): never ran" in report
+    assert "• portfolio (daily at 06:00): never ran" in report
+
+    watchdog.record("alerts", ok=True)
+    watchdog.record("portfolio", ok=False)
+    report = _job_status_report(watchdog)
+    assert "✅ alerts (every 60m): last run 2026-07-10 12:00, ok" in report
+    assert "❌ portfolio (daily at 06:00): last run 2026-07-10 12:00, failed" in report
+    assert "overdue" not in report
+
+    state["now"] += timedelta(hours=2)  # > 1.5x the 60m alert interval
+    report = _job_status_report(watchdog)
+    assert "✅ alerts (every 60m): last run 2026-07-10 12:00, ok ⚠️ overdue" in report
+
+
+def test_status_handler_shows_job_health(monkeypatch) -> None:
+    app = _build(technical=StubTechnical(statuses=[_holding_status()]))
+    fake_jq = FakeJobQueue()
+    app._job_queue = fake_jq
+    monkeypatch.setattr(botmod, "_register_commands", AsyncMock())
+    run(app.post_init(app))
+
+    # Before any run: jobs are registered but have never run.
+    update = make_update()
+    run(handler(app, "status")(update, make_context()))
+    text = texts(update.message)[0]
+    assert "Jobs:" in text
+    assert "• scheduled-portfolio-check (daily at 06:00): never ran" in text
+    assert "• portfolio-alerts (every 60m): never ran" in text
+
+    # After a successful portfolio run the job shows up as ok.
+    portfolio_job = next(
+        j for j in fake_jq.daily if j.name == "scheduled-portfolio-check"
+    )
+    pctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+    run(portfolio_job.callback(pctx))
+    update = make_update()
+    run(handler(app, "status")(update, make_context()))
+    text = texts(update.message)[0]
+    assert "✅ scheduled-portfolio-check (daily at 06:00): last run" in text
+
+
+def test_status_handler_shows_failed_job(monkeypatch) -> None:
+    app = _build(alert=StubAlert(raises=True))
+    fake_jq = FakeJobQueue()
+    app._job_queue = fake_jq
+    monkeypatch.setattr(botmod, "_register_commands", AsyncMock())
+    run(app.post_init(app))
+    alert_job = fake_jq.repeating[0]
+    actx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+    run(alert_job.callback(actx))
+
+    update = make_update()
+    run(handler(app, "status")(update, make_context()))
+    text = texts(update.message)[0]
+    assert "❌ portfolio-alerts (every 60m): last run" in text
+    assert "failed" in text
+
+
+def test_status_without_scheduling_reports_no_jobs() -> None:
+    app = _build()
+    update = make_update()
+    run(handler(app, "status")(update, make_context()))
+    text = texts(update.message)[0]
+    assert "Jobs:\nno scheduled jobs registered" in text
+
+
+def test_scheduled_screener_records_watchdog_outcome(monkeypatch, tmp_path) -> None:
+    config = _config(
+        scheduled_screener={
+            "enabled": True,
+            "times": ["16:00"],
+            "commands": [
+                {
+                    "label": "India EMA",
+                    "command": [
+                        sys.executable,
+                        "-c",
+                        "print('name,close,change,setup_score');print('AAA,1,1,1')",
+                    ],
+                }
+            ],
+        },
+    )
+    real_screener = ScheduledScreenerService(config, tmp_path / "snap.json")
+    app = _build(config=config, screener=real_screener)
+    fake_jq = FakeJobQueue()
+    app._job_queue = fake_jq
+    monkeypatch.setattr(botmod, "_register_commands", AsyncMock())
+    run(app.post_init(app))
+
+    screener_job = next(
+        j for j in fake_jq.daily if j.name == "scheduled-screener-16:00"
+    )
+    sctx = SimpleNamespace(
+        bot=SimpleNamespace(send_message=AsyncMock()),
+        job=SimpleNamespace(data=screener_job.data, name="scheduled-screener-16:00"),
+    )
+    run(screener_job.callback(sctx))
+
+    update = make_update()
+    run(handler(app, "status")(update, make_context()))
+    text = texts(update.message)[0]
+    assert "✅ scheduled-screener-16:00 (daily at 16:00): last run" in text
+
+
+# --- regime banner on the daily portfolio report ------------------------------
+
+
+def test_regime_banner_formats_markets() -> None:
+    market_data = StubMarketData({"india": "Bull (high vol)", "us": "Pullback"})
+    banner = _regime_banner(market_data, {"india", "us"})
+    assert banner == "🌊 NIFTY: Bull (high vol) | S&amp;P 500: Pullback"
+
+
+def test_regime_banner_filters_to_requested_markets() -> None:
+    market_data = StubMarketData({"india": "Bull", "us": "Bear"})
+    assert _regime_banner(market_data, {"india"}) == "🌊 NIFTY: Bull"
+
+
+def test_regime_banner_absent_without_data() -> None:
+    assert _regime_banner(None, {"india", "us"}) is None
+    assert _regime_banner(StubMarketData(), {"india", "us"}) is None
+    assert _regime_banner(StubMarketData(raises=True), {"india", "us"}) is None
+
+
+def test_scheduled_report_starts_with_regime_banner(monkeypatch) -> None:
+    app = _build(
+        technical=StubTechnical(statuses=[_holding_status()]),
+        market_data=StubMarketData({"india": "Bull", "us": "Pullback"}),
+    )
+    fake_jq = FakeJobQueue()
+    app._job_queue = fake_jq
+    monkeypatch.setattr(botmod, "_register_commands", AsyncMock())
+    run(app.post_init(app))
+    portfolio_job = next(
+        j for j in fake_jq.daily if j.name == "scheduled-portfolio-check"
+    )
+    pctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+    run(portfolio_job.callback(pctx))
+    text = pctx.bot.send_message.await_args_list[0].kwargs["text"]
+    assert text.startswith("🌊 NIFTY: Bull | S&amp;P 500: Pullback\n")
+    assert "Portfolio Check" in text
+
+
+def test_scheduled_report_sends_without_banner_when_unavailable(monkeypatch) -> None:
+    app = _build(
+        technical=StubTechnical(statuses=[_holding_status()]),
+        market_data=StubMarketData(raises=True),
+    )
+    fake_jq = FakeJobQueue()
+    app._job_queue = fake_jq
+    monkeypatch.setattr(botmod, "_register_commands", AsyncMock())
+    run(app.post_init(app))
+    portfolio_job = next(
+        j for j in fake_jq.daily if j.name == "scheduled-portfolio-check"
+    )
+    pctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+    run(portfolio_job.callback(pctx))
+    text = pctx.bot.send_message.await_args_list[0].kwargs["text"]
+    assert not text.startswith("🌊")
+    assert "Portfolio Check" in text
+
+
+def test_manual_check_portfolio_has_no_banner() -> None:
+    app = _build(
+        technical=StubTechnical(statuses=[_holding_status()]),
+        market_data=StubMarketData({"india": "Bull", "us": "Pullback"}),
+    )
+    update = make_update()
+    run(handler(app, "check_portfolio")(update, make_context()))
+    report = texts(update.message)[1]
+    assert not report.startswith("🌊")
