@@ -236,6 +236,16 @@ def _sync_stop_loss(config: BotConfig, symbol: str, stop_loss: float) -> None:
             item.stop_loss = stop_loss
 
 
+def _sync_portfolio(config: BotConfig, rows: list[dict]) -> int:
+    """Replace the in-memory portfolio with rows fetched from Turso."""
+    config.portfolio[:] = [PortfolioItem.model_validate(row) for row in rows]
+    return len(config.portfolio)
+
+
+def _symbol_is_valid(status) -> bool:
+    return status.error is None and status.close is not None
+
+
 def _holdings_keyboard(config: BotConfig) -> InlineKeyboardMarkup:
     buttons = []
     row: list[InlineKeyboardButton] = []
@@ -481,6 +491,15 @@ def build_application(
                     logging.exception(
                         "failed to send portfolio report message to chat %s", chat_id
                     )
+
+    async def _refresh_portfolio(context: ContextTypes.DEFAULT_TYPE) -> None:
+        try:
+            rows = await asyncio.to_thread(portfolio_repo.list)
+            count = _sync_portfolio(config, rows)
+            logging.info("refreshed %d holdings from Turso", count)
+        except Exception as exc:
+            logging.exception("scheduled portfolio refresh failed")
+            await notifier.notify(context.bot, "portfolio-refresh", exc)
 
     async def run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await _guard(config, update) and update.effective_chat and update.message:
@@ -777,6 +796,17 @@ def build_application(
                 await update.message.reply_text(ADD_USAGE)
                 return
         market = market or _infer_market(symbol)
+        await update.message.reply_text(f"Validating {symbol}...")
+        try:
+            detail = await asyncio.to_thread(technical_service.detail, symbol, market)
+        except Exception:
+            logging.exception("validating holding %s failed", symbol)
+            await update.message.reply_text("Ticker validation failed. See logs.")
+            return
+        if not _symbol_is_valid(detail):
+            reason = detail.error or "No price data available"
+            await update.message.reply_text(f"{symbol} could not be validated: {reason}")
+            return
         try:
             saved = await asyncio.to_thread(
                 portfolio_repo.upsert, symbol, market, avg_price, stop_loss
@@ -1392,6 +1422,7 @@ def build_application(
         config,
         screener_service,
         _scheduled_portfolio_check,
+        _refresh_portfolio,
         _alert_check,
         notifier,
         paper_engine,
@@ -1408,6 +1439,7 @@ def _post_init(
     config: BotConfig,
     screener_service: ScheduledScreenerService,
     portfolio_callback,
+    portfolio_refresh_callback,
     alert_callback,
     notifier: _AdminNotifier | None = None,
     paper_engine: PaperTradingEngine | None = None,
@@ -1416,6 +1448,7 @@ def _post_init(
     async def post_init(app: Application) -> None:
         await _register_commands(app)
         _schedule_screener_jobs(app, config, screener_service, notifier, watchdog)
+        _schedule_portfolio_refresh_jobs(app, config, portfolio_refresh_callback)
         _schedule_portfolio_jobs(app, config, portfolio_callback, watchdog)
         _schedule_alert_jobs(app, config, alert_callback, watchdog)
         if paper_engine is not None:
@@ -1425,6 +1458,24 @@ def _post_init(
 
 
 PORTFOLIO_CHECK_TIME = "06:00"
+PORTFOLIO_REFRESH_TIME = "05:55"
+
+
+def _schedule_portfolio_refresh_jobs(
+    app: Application, config: BotConfig, callback
+) -> None:
+    if app.job_queue is None:
+        logging.warning("portfolio refresh disabled: application has no job queue")
+        return
+
+    tz = ZoneInfo(config.timezone)
+    hour, minute = (int(part) for part in PORTFOLIO_REFRESH_TIME.split(":"))
+    run_time = time(hour=hour, minute=minute, tzinfo=tz)
+    app.job_queue.run_daily(
+        callback,
+        time=run_time,
+        name="portfolio-refresh",
+    )
 
 
 def _schedule_portfolio_jobs(

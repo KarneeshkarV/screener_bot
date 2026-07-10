@@ -23,6 +23,7 @@ from screener_bot.bot import (
     _regime_banner,
     _register_commands,
     _schedule_alert_jobs,
+    _schedule_portfolio_refresh_jobs,
     _schedule_portfolio_jobs,
     _schedule_screener_jobs,
     _scheduled_screener_callback,
@@ -203,6 +204,17 @@ class StubPaper:
         return [("2025-01-01", 10_000.0), ("2025-01-05", 11_200.0)]
 
 
+class StubRepo:
+    def __init__(self, rows=None, raises=False):
+        self.rows = rows or [{"symbol": "MSFT", "market": "us", "ruleset": "x"}]
+        self.raises = raises
+
+    def list(self):
+        if self.raises:
+            raise RuntimeError("boom")
+        return self.rows
+
+
 def _settings(token="123:ABC") -> EnvSettings:
     return EnvSettings(telegram_bot_token=token)
 
@@ -259,6 +271,7 @@ def _build(
     watchlist=None,
     paper=None,
     market_data=None,
+    repo=None,
 ):
     return build_application(
         _settings(),
@@ -267,6 +280,7 @@ def _build(
         ownership or StubOwnership(),
         screener or StubScreener(),
         alert or StubAlert(),
+        repo or StubRepo(),
         paper_engine=paper or StubPaper(),
         insights_service=insights or StubInsights(),
         watchlist_store=watchlist or StubWatchlist(),
@@ -738,6 +752,12 @@ def test_schedule_portfolio_jobs_without_queue() -> None:
     _schedule_portfolio_jobs(SimpleNamespace(job_queue=None), _config(), AsyncMock())
 
 
+def test_schedule_portfolio_refresh_jobs_without_queue() -> None:
+    _schedule_portfolio_refresh_jobs(
+        SimpleNamespace(job_queue=None), _config(), AsyncMock()
+    )
+
+
 def test_schedule_alert_jobs_disabled() -> None:
     config = _config(alerts={"enabled": False})
     app = SimpleNamespace(job_queue=FakeJobQueue())
@@ -862,6 +882,7 @@ def test_post_init_schedules_and_invokes_callbacks(monkeypatch, tmp_path) -> Non
     daily_names = {job.name for job in fake_jq.daily}
     assert "scheduled-screener-16:00" in daily_names
     assert "scheduled-screener-02:30" in daily_names
+    assert "portfolio-refresh" in daily_names
     assert "scheduled-portfolio-check" in daily_names
     assert [job.name for job in fake_jq.repeating] == ["portfolio-alerts"]
 
@@ -875,6 +896,13 @@ def test_post_init_schedules_and_invokes_callbacks(monkeypatch, tmp_path) -> Non
     )
     run(screener_job.callback(sctx))
     sctx.bot.send_message.assert_awaited()
+
+    # scheduled Turso portfolio refresh
+    refresh_job = next(j for j in fake_jq.daily if j.name == "portfolio-refresh")
+    rctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+    run(refresh_job.callback(rctx))
+    assert [item.symbol for item in config.portfolio] == ["MSFT"]
+    rctx.bot.send_message.assert_not_awaited()
 
     # scheduled portfolio check
     portfolio_job = next(

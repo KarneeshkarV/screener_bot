@@ -18,6 +18,7 @@ from screener_bot.bot import (
     build_application,
 )
 from screener_bot.config import BotConfig, EnvSettings
+from screener_bot.technical import DetailStatus
 
 
 # --- config / stub services ------------------------------------------------
@@ -37,11 +38,22 @@ def _config(**overrides) -> BotConfig:
 
 
 class StubTechnical:
+    def __init__(self, *, detail_error: str | None = None, raises: bool = False):
+        self.detail_error = detail_error
+        self.raises = raises
+
     def check_portfolio(self):
         return []
 
-    def detail(self, symbol, market=None):  # pragma: no cover - unused here
-        raise NotImplementedError
+    def detail(self, symbol, market=None):
+        if self.raises:
+            raise RuntimeError("boom")
+        return DetailStatus(
+            symbol=symbol,
+            market=market,
+            close=None if self.detail_error else 100.0,
+            error=self.detail_error,
+        )
 
     def bars(self, symbol, market=None):  # pragma: no cover - unused here
         return None, None, None
@@ -76,6 +88,15 @@ class StubRepo:
         self.upsert_calls: list[tuple] = []
         self.remove_calls: list[str] = []
         self.set_stop_calls: list[tuple] = []
+        self.list_calls = 0
+
+    def list(self):
+        if self.raises:
+            raise RuntimeError("boom")
+        self.list_calls += 1
+        return [
+            {"symbol": "MSFT", "market": "us", "ruleset": "x"},
+        ]
 
     def upsert(
         self, symbol, market, avg_price, stop_loss=None, ruleset="swing_momentum"
@@ -104,12 +125,12 @@ class StubRepo:
         return self.updated
 
 
-def _build(*, config=None, repo=None):
+def _build(*, config=None, repo=None, technical=None):
     config = config or _config()
     app = build_application(
         EnvSettings(telegram_bot_token="123:ABC"),
         config,
-        StubTechnical(),
+        technical or StubTechnical(),
         StubOwnership(),
         StubScreener(),
         StubAlert(),
@@ -196,7 +217,8 @@ def test_add_happy_path_defaults_market_and_updates_config() -> None:
     update = make_update()
     run(handler(app, "add")(update, make_context(args=["aapl", "190.5"])))
     assert repo.upsert_calls == [("AAPL", "us", 190.5, None, "swing_momentum")]
-    reply = texts(update.message)[0]
+    assert texts(update.message)[0] == "Validating AAPL..."
+    reply = texts(update.message)[-1]
     assert "Saved AAPL (us)" in reply
     assert "avg 190.5" in reply
     item = next(i for i in config.portfolio if i.symbol == "AAPL")
@@ -213,7 +235,7 @@ def test_add_with_market_and_stop() -> None:
         )
     )
     assert repo.upsert_calls == [("TCS", "india", 3500.0, 3300.0, "swing_momentum")]
-    reply = texts(update.message)[0]
+    reply = texts(update.message)[-1]
     assert "Saved TCS (india)" in reply
     assert "stop 3300.0" in reply
     item = next(i for i in config.portfolio if i.symbol == "TCS")
@@ -269,6 +291,32 @@ def test_add_reports_store_failure() -> None:
     update = make_update()
     run(handler(app, "add")(update, make_context(args=["AAPL", "190"])))
     assert "Portfolio update failed. See logs." in texts(update.message)
+
+
+def test_add_rejects_unvalidated_symbol() -> None:
+    repo = StubRepo()
+    app, _ = _build(
+        repo=repo, technical=StubTechnical(detail_error="No price data available")
+    )
+    update = make_update()
+    run(handler(app, "add")(update, make_context(args=["BAD", "190"])))
+    assert texts(update.message) == [
+        "Validating BAD...",
+        "BAD could not be validated: No price data available",
+    ]
+    assert repo.upsert_calls == []
+
+
+def test_add_reports_validation_failure() -> None:
+    repo = StubRepo()
+    app, _ = _build(repo=repo, technical=StubTechnical(raises=True))
+    update = make_update()
+    run(handler(app, "add")(update, make_context(args=["AAPL", "190"])))
+    assert texts(update.message) == [
+        "Validating AAPL...",
+        "Ticker validation failed. See logs.",
+    ]
+    assert repo.upsert_calls == []
 
 
 def test_add_unauthorized() -> None:
