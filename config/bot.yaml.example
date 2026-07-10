@@ -73,7 +73,8 @@ alerts:
   interval_minutes: 60         # how often the alert check runs
   near_high_pct: 15.0          # flag when within this % of the 52-week high
   near_stop_pct: 3.0           # flag when within this % above the stop-loss
-  volume_spike_multiple: 2.0   # flag when volume >= N x the 20-day average
+  volume_spike_multiple: 2.0   # flag when RVOL >= N x the 20-day average
+  volume_z_threshold: 2.0      # or when the 90-day volume z-score >= N
   # chat_ids: []               # defaults to telegram.allowed_chat_ids
 
 # Paper-trading entry gate. Exits and stops always run. Missing benchmark data

@@ -26,13 +26,29 @@ uv run python -m screener_bot
 
 - `/start`
 - `/help`
-- `/status`
+- `/status` — bot status plus per-job health (last run, ⚠️ overdue flags)
 - `/run` — run screener changes now (`/run india ema` for one screener)
 - `/run_all` — run all screeners and show the full lists
 - `/check_portfolio` — check every configured holding
 - `/stock SYMBOL [us|india]` — detailed technicals plus a candlestick chart
   (EMA 20/50/200 overlay + volume)
+- `/chart SYMBOL [1m|3m|6m|1y] [us|india]` — price chart with EMA overlays
+- `/conviction SYMBOL [us|india]` — composite conviction card
+- `/seasonality SYMBOL [us|india]` — monthly seasonality stats
+- `/uvol SYMBOL [us|india]` — unusual-volume reading (RVOL / z-score)
+- `/size SYMBOL STOP [risk=1] [capital=1000000]` — position sizing
+- `/add SYMBOL AVG_PRICE [us|india] [sl=STOP]` — add or update a holding
+- `/remove SYMBOL` / `/setstop SYMBOL STOP` — manage holdings
+- `/watch SYMBOL [us|india]` / `/unwatch SYMBOL` / `/watchlist` — watchlist
+  (watched symbols also get hourly change alerts)
 - `/alerts` — run a change check now
+- `/paper_status`, `/paper_portfolios`, `/paper_trades`, `/paper_metrics`,
+  `/paper_enable`, `/paper_disable`, `/paper_reset` — paper-trading book
+  (`/paper_metrics` includes a benchmark comparison and equity-curve chart)
+
+Reports also carry inline buttons: screener deltas offer [Watch],
+[Conviction] and [Paper buy] on added symbols; alerts offer [Chart]/[Detail]
+and [Raise stop] when a paper position is open.
 
 Only chat IDs listed in `telegram.allowed_chat_ids` can use the bot.
 
@@ -45,7 +61,8 @@ check:
 - entry/exit ruleset signal flips,
 - a new 52-week high or low,
 - price moving within `near_high_pct`% of the 52-week high,
-- a volume spike above `volume_spike_multiple`× the 20-day average.
+- a volume spike: RVOL above `volume_spike_multiple`× the 20-day average, or
+  a 90-day volume z-score above `volume_z_threshold`.
 
 The first run records a silent baseline, and data gaps never produce spurious
 alerts. State is persisted to the Turso `bot_state` table when Turso is
@@ -58,6 +75,7 @@ alerts:
   interval_minutes: 60
   near_high_pct: 15
   volume_spike_multiple: 2.0
+  volume_z_threshold: 2.0
   # chat_ids: []   # defaults to telegram.allowed_chat_ids
 ```
 
