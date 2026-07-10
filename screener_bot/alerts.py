@@ -107,11 +107,20 @@ class AlertService:
         near_high = bool(
             near_threshold is not None and close is not None and close >= near_threshold
         )
+        # Volume spike comes from the unusual-volume detector's statistics
+        # (90-day z-score and 20-day RVOL over prior-bar averages) rather than
+        # a naive `volume > multiple * average` read on the spike day itself.
+        # It fires when either the z-score or the RVOL crosses its threshold;
+        # missing metrics (short/stale history) simply mean no spike.
         vol_spike = bool(
-            status.last_volume is not None
-            and status.avg_volume_20
-            and status.last_volume
-            >= status.avg_volume_20 * alerts.volume_spike_multiple
+            (
+                status.volume_z is not None
+                and status.volume_z >= alerts.volume_z_threshold
+            )
+            or (
+                status.volume_rvol is not None
+                and status.volume_rvol >= alerts.volume_spike_multiple
+            )
         )
         stop = status.item.stop_loss
         at_stop = bool(stop is not None and close is not None and close <= stop)
@@ -178,8 +187,15 @@ class AlertService:
             lines.append(f"🔻 New 52-week low ({cur_symbol}{low:.2f})")
 
         if cur["vol_spike"] and not old.get("vol_spike"):
-            rel = status.last_volume / status.avg_volume_20
-            lines.append(f"🔊 Volume spike: {rel:.1f}× 20d avg")
+            z = status.volume_z
+            if status.volume_rvol is not None:
+                detail = f"{status.volume_rvol:.1f}× 20d avg"
+            elif status.avg_volume_20 and status.last_volume is not None:
+                detail = f"{status.last_volume / status.avg_volume_20:.1f}× 20d avg"
+            else:
+                detail = "elevated"
+            z_note = f" (z {z:.1f})" if z is not None else ""
+            lines.append(f"🔊 Volume spike: {detail}{z_note}")
 
         return lines
 

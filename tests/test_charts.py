@@ -51,3 +51,16 @@ def test_all_nan_rows_drop_to_empty_returns_none() -> None:
         index=idx,
     )
     assert render_price_chart(df, "X") is None
+
+
+def test_lookback_slices_to_requested_window() -> None:
+    # 1-month window over a long history still renders (EMAs computed on the
+    # full series before slicing, so overlays stay warmed up).
+    png = render_price_chart(_ohlcv(260), "AAPL", lookback=21)
+    assert isinstance(png, bytes) and png[:4] == b"\x89PNG"
+
+
+def test_each_chart_period_renders() -> None:
+    for lookback in (21, 63, 126, 252):
+        png = render_price_chart(_ohlcv(300), "AAPL", lookback=lookback)
+        assert isinstance(png, bytes) and png[:4] == b"\x89PNG"

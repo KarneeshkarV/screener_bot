@@ -110,7 +110,42 @@ def _settings(token="123:ABC") -> EnvSettings:
     return EnvSettings(telegram_bot_token=token)
 
 
-def _build(*, config=None, technical=None, ownership=None, screener=None, alert=None):
+class StubInsights:
+    def __init__(self, *, card=None, seasonality=None, event=None, raises=False):
+        self.card = card
+        self.seasonality_report = seasonality
+        self.event = event
+        self.raises = raises
+        self.calls: list[tuple] = []
+
+    def conviction(self, symbol, market):
+        self.calls.append(("conviction", symbol, market))
+        if self.raises:
+            raise RuntimeError("boom")
+        return self.card
+
+    def seasonality(self, symbol, market):
+        self.calls.append(("seasonality", symbol, market))
+        if self.raises:
+            raise RuntimeError("boom")
+        return symbol, self.seasonality_report
+
+    def unusual_volume(self, symbol, market):
+        self.calls.append(("uvol", symbol, market))
+        if self.raises:
+            raise RuntimeError("boom")
+        return symbol, self.event
+
+
+def _build(
+    *,
+    config=None,
+    technical=None,
+    ownership=None,
+    screener=None,
+    alert=None,
+    insights=None,
+):
     return build_application(
         _settings(),
         config or _config(),
@@ -118,6 +153,7 @@ def _build(*, config=None, technical=None, ownership=None, screener=None, alert=
         ownership or StubOwnership(),
         screener or StubScreener(),
         alert or StubAlert(),
+        insights_service=insights or StubInsights(),
     )
 
 
@@ -845,3 +881,331 @@ def test_scheduled_alert_check_with_no_report(monkeypatch) -> None:
     actx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
     run(alert_job.callback(actx))
     actx.bot.send_message.assert_not_awaited()
+
+
+# --- conviction / seasonality / uvol / chart / size --------------------------
+
+
+def _conviction_card():
+    from datetime import date
+
+    from screener.conviction import ConvictionCard, PillarResult
+
+    return ConvictionCard(
+        symbol="AAPL",
+        market="us",
+        as_of=date(2026, 7, 9),
+        composite=68.4,
+        pillars=[
+            PillarResult(
+                name="trend", score=80.0, evidence="EMA stack 4/4", status="ok"
+            ),
+            PillarResult(name="risk", status="skipped", reason="no pledge data"),
+        ],
+    )
+
+
+def _seasonality_report():
+    from datetime import date
+
+    from screener.seasonality import GroupStats, SeasonalityReport
+
+    stats = GroupStats(
+        label="Jan",
+        count=5,
+        mean=0.021,
+        median=0.015,
+        win_rate=0.8,
+        best=0.1,
+        worst=-0.05,
+    )
+    return SeasonalityReport(
+        ticker="AAPL",
+        start=date(2016, 1, 4),
+        end=date(2026, 7, 9),
+        monthly=[stats],
+        turn_of_month=[],
+        day_of_week=[],
+    )
+
+
+def _uvol_event():
+    from datetime import date
+
+    from screener.unusual_volume.detector import Event
+
+    return Event(
+        symbol="AAPL",
+        date=date(2026, 7, 9),
+        close=190.0,
+        pct_change=2.5,
+        volume=9_000_000.0,
+        avg_volume_20d=3_000_000.0,
+        rvol=3.0,
+        rvol_5d=2.8,
+        rvol_50d=2.5,
+        rvol_90d=2.2,
+        z_score=3.4,
+        pct_rank_252d=0.99,
+        direction="BUYING",
+        strength="HIGH",
+    )
+
+
+def test_new_commands_are_registered() -> None:
+    for fragment in ("/conviction", "/seasonality", "/uvol", "/chart", "/size"):
+        assert fragment in HELP_TEXT
+    names = {command.command for command in BOT_COMMANDS}
+    assert {"conviction", "seasonality", "uvol", "chart", "size"} <= names
+    app = _build()
+    for command in ("conviction", "seasonality", "uvol", "chart", "size"):
+        assert handler(app, command) is not None
+
+
+def test_conviction_usage_without_args() -> None:
+    app = _build()
+    update = make_update()
+    run(handler(app, "conviction")(update, make_context()))
+    assert "Usage: /conviction" in texts(update.message)[0]
+
+
+def test_conviction_rejects_unknown_token() -> None:
+    insights = StubInsights(card=_conviction_card())
+    app = _build(insights=insights)
+    update = make_update()
+    run(handler(app, "conviction")(update, make_context(args=["AAPL", "bogus"])))
+    assert "Usage: /conviction" in texts(update.message)[0]
+    assert insights.calls == []
+
+
+def test_conviction_sends_card() -> None:
+    insights = StubInsights(card=_conviction_card())
+    app = _build(insights=insights)
+    update = make_update()
+    run(handler(app, "conviction")(update, make_context(args=["aapl"])))
+    sent = texts(update.message)
+    assert sent[0] == "Computing conviction for AAPL..."
+    assert insights.calls == [("conviction", "AAPL", "us")]
+    body = "\n".join(sent[1:])
+    assert "Composite: 68.4/100" in body
+    assert "skipped: no pledge data" in body
+
+
+def test_conviction_market_token_overrides_inference() -> None:
+    insights = StubInsights(card=_conviction_card())
+    app = _build(insights=insights)
+    update = make_update()
+    run(handler(app, "conviction")(update, make_context(args=["TCS", "india"])))
+    assert insights.calls == [("conviction", "TCS", "india")]
+
+
+def test_conviction_failure_reports_error() -> None:
+    app = _build(insights=StubInsights(raises=True))
+    update = make_update()
+    run(handler(app, "conviction")(update, make_context(args=["AAPL"])))
+    assert "Conviction check failed. See logs." in texts(update.message)
+
+
+def test_seasonality_sends_report() -> None:
+    insights = StubInsights(seasonality=_seasonality_report())
+    app = _build(insights=insights)
+    update = make_update()
+    run(handler(app, "seasonality")(update, make_context(args=["AAPL"])))
+    sent = texts(update.message)
+    assert sent[0] == "Computing seasonality for AAPL..."
+    body = "\n".join(sent[1:])
+    assert "Seasonality — AAPL" in body
+    assert "Jan" in body
+
+
+def test_seasonality_usage_and_no_data() -> None:
+    app = _build(insights=StubInsights(seasonality=None))
+    update = make_update()
+    run(handler(app, "seasonality")(update, make_context()))
+    assert "Usage: /seasonality" in texts(update.message)[0]
+
+    update = make_update()
+    run(handler(app, "seasonality")(update, make_context(args=["AAPL"])))
+    assert "No price data available for AAPL." in texts(update.message)
+
+
+def test_seasonality_failure_reports_error() -> None:
+    app = _build(insights=StubInsights(raises=True))
+    update = make_update()
+    run(handler(app, "seasonality")(update, make_context(args=["AAPL"])))
+    assert "Seasonality check failed. See logs." in texts(update.message)
+
+
+def test_uvol_sends_reading() -> None:
+    insights = StubInsights(event=_uvol_event())
+    app = _build(insights=insights)
+    update = make_update()
+    run(handler(app, "uvol")(update, make_context(args=["aapl", "us"])))
+    sent = texts(update.message)
+    assert sent[0] == "Checking volume for AAPL..."
+    assert insights.calls == [("uvol", "AAPL", "us")]
+    body = "\n".join(sent[1:])
+    assert "RVOL 20d:" in body and "3.0×" in body
+    assert "Z-score 90d:</b> 3.4" in body
+    assert "BUYING" in body
+
+
+def test_uvol_without_event_and_usage() -> None:
+    app = _build(insights=StubInsights(event=None))
+    update = make_update()
+    run(handler(app, "uvol")(update, make_context(args=["AAPL"])))
+    assert any("No volume reading available" in t for t in texts(update.message))
+
+    update = make_update()
+    run(handler(app, "uvol")(update, make_context()))
+    assert "Usage: /uvol" in texts(update.message)[0]
+
+
+def test_uvol_failure_reports_error() -> None:
+    app = _build(insights=StubInsights(raises=True))
+    update = make_update()
+    run(handler(app, "uvol")(update, make_context(args=["AAPL"])))
+    assert "Volume check failed. See logs." in texts(update.message)
+
+
+def test_chart_command_renders_default_period(monkeypatch) -> None:
+    captured = {}
+
+    def fake_render(bars, symbol, lookback=180):
+        captured["symbol"] = symbol
+        captured["lookback"] = lookback
+        return b"PNGDATA"
+
+    monkeypatch.setattr(botmod, "render_price_chart", fake_render)
+    app = _build(technical=StubTechnical(bars=("us", "AAPL", _chart_bars())))
+    update = make_update()
+    run(handler(app, "chart")(update, make_context(args=["aapl"])))
+    assert texts(update.message)[0] == "Rendering 6m chart for AAPL..."
+    assert captured == {"symbol": "AAPL", "lookback": 126}
+    update.message.reply_photo.assert_awaited_once()
+
+
+def test_chart_command_period_and_market_tokens(monkeypatch) -> None:
+    captured = {}
+
+    def fake_render(bars, symbol, lookback=180):
+        captured["lookback"] = lookback
+        return b"PNGDATA"
+
+    monkeypatch.setattr(botmod, "render_price_chart", fake_render)
+    app = _build(technical=StubTechnical(bars=("india", "TCS.NS", _chart_bars())))
+    update = make_update()
+    run(handler(app, "chart")(update, make_context(args=["TCS", "3m", "india"])))
+    assert captured["lookback"] == 63
+    update.message.reply_photo.assert_awaited_once()
+
+
+def test_chart_command_usage_and_bad_token() -> None:
+    app = _build()
+    update = make_update()
+    run(handler(app, "chart")(update, make_context()))
+    assert "Usage: /chart" in texts(update.message)[0]
+
+    update = make_update()
+    run(handler(app, "chart")(update, make_context(args=["AAPL", "2w"])))
+    assert "Usage: /chart" in texts(update.message)[0]
+
+
+def test_chart_command_no_data() -> None:
+    app = _build(technical=StubTechnical(bars=(None, None, None)))
+    update = make_update()
+    run(handler(app, "chart")(update, make_context(args=["AAPL"])))
+    assert "No price data available for AAPL." in texts(update.message)
+
+
+def test_chart_command_render_failure(monkeypatch) -> None:
+    def boom(bars, symbol, lookback=180):
+        raise RuntimeError("render fail")
+
+    monkeypatch.setattr(botmod, "render_price_chart", boom)
+    app = _build(technical=StubTechnical(bars=("us", "AAPL", _chart_bars())))
+    update = make_update()
+    run(handler(app, "chart")(update, make_context(args=["AAPL"])))
+    assert "Chart failed. See logs." in texts(update.message)
+
+
+def test_chart_command_send_failure(monkeypatch) -> None:
+    monkeypatch.setattr(botmod, "render_price_chart", lambda *a, **k: b"PNG")
+    app = _build(technical=StubTechnical(bars=("us", "AAPL", _chart_bars())))
+    update = make_update()
+    update.message.reply_photo.side_effect = RuntimeError("send fail")
+    run(handler(app, "chart")(update, make_context(args=["AAPL"])))
+    assert "Chart failed. See logs." in texts(update.message)
+
+
+def test_size_command_happy_path() -> None:
+    detail = DetailStatus(symbol="AAPL", market="us", close=100.0, atr14=2.5)
+    app = _build(technical=StubTechnical(detail=detail))
+    update = make_update()
+    run(handler(app, "size")(update, make_context(args=["aapl", "90"])))
+    sent = texts(update.message)
+    assert sent[0] == "Sizing AAPL..."
+    body = "\n".join(sent[1:])
+    assert "Shares:</b> 1,000" in body
+    assert "(10.0% of capital)" in body
+    assert "ATR 14:" in body
+
+
+def test_size_command_custom_risk_and_capital() -> None:
+    detail = DetailStatus(symbol="AAPL", market="us", close=100.0)
+    app = _build(technical=StubTechnical(detail=detail))
+    update = make_update()
+    run(
+        handler(app, "size")(
+            update, make_context(args=["AAPL", "95", "risk=2", "capital=50000"])
+        )
+    )
+    body = "\n".join(texts(update.message)[1:])
+    # budget 1,000 / risk-per-share 5 -> 200 shares
+    assert "Shares:</b> 200" in body
+
+
+def test_size_command_validation() -> None:
+    detail = DetailStatus(symbol="AAPL", market="us", close=100.0)
+    app = _build(technical=StubTechnical(detail=detail))
+
+    update = make_update()
+    run(handler(app, "size")(update, make_context(args=["AAPL"])))
+    assert "Usage: /size" in texts(update.message)[0]
+
+    update = make_update()
+    run(handler(app, "size")(update, make_context(args=["AAPL", "-5"])))
+    assert "STOP must be a positive number." in texts(update.message)
+
+    update = make_update()
+    run(handler(app, "size")(update, make_context(args=["AAPL", "90", "risk=0"])))
+    assert "risk must be a positive percent below 100." in texts(update.message)
+
+    update = make_update()
+    run(handler(app, "size")(update, make_context(args=["AAPL", "90", "capital=x"])))
+    assert "capital must be a positive number." in texts(update.message)
+
+    update = make_update()
+    run(handler(app, "size")(update, make_context(args=["AAPL", "90", "bogus"])))
+    assert "Usage: /size" in texts(update.message)[0]
+
+    update = make_update()
+    run(handler(app, "size")(update, make_context(args=["AAPL", "120"])))
+    assert any(
+        "STOP must be below the current price" in t for t in texts(update.message)
+    )
+
+
+def test_size_command_no_price_data() -> None:
+    detail = DetailStatus(symbol="AAPL", error="No price data available")
+    app = _build(technical=StubTechnical(detail=detail))
+    update = make_update()
+    run(handler(app, "size")(update, make_context(args=["AAPL", "90"])))
+    assert "No price data available for AAPL." in texts(update.message)
+
+
+def test_size_command_failure_reports_error() -> None:
+    app = _build(technical=StubTechnical(raises=True))
+    update = make_update()
+    run(handler(app, "size")(update, make_context(args=["AAPL", "90"])))
+    assert "Position sizing failed. See logs." in texts(update.message)

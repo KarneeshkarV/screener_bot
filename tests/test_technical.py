@@ -284,3 +284,63 @@ def test_detail_skips_indicators_that_error(monkeypatch) -> None:
     status = svc.detail("AAPL", "us")
     assert status.close is not None  # close comes straight from the bars
     assert status.rsi14 is None  # every indicator was skipped
+
+
+# --- volume z-score / RVOL metrics ------------------------------------------
+
+
+def _recent_frame(periods: int, *, spike_last_volume: bool = False) -> pd.DataFrame:
+    """Bars ending today so the unusual-volume detector staleness check passes."""
+    idx = pd.date_range(end=pd.Timestamp.today().normalize(), periods=periods)
+    close = pd.Series([100.0 + i * 0.1 for i in range(periods)], index=idx, dtype=float)
+    volume = pd.Series(
+        [900.0 if i % 2 else 1100.0 for i in range(periods)], index=idx, dtype=float
+    )
+    if spike_last_volume:
+        volume.iloc[-1] = 8000.0
+    return pd.DataFrame(
+        {
+            "open": close - 1,
+            "high": close + 1,
+            "low": close - 2,
+            "close": close,
+            "volume": volume,
+        },
+        index=idx,
+    )
+
+
+def test_check_portfolio_computes_volume_metrics_on_spike() -> None:
+    frame = _recent_frame(120, spike_last_volume=True)
+    statuses = TechnicalService(
+        _config(), StubFetcher({"AAPL": frame})
+    ).check_portfolio()
+    status = statuses[0]
+    assert status.volume_rvol is not None and status.volume_rvol > 2.0
+    assert status.volume_z is not None and status.volume_z > 2.0
+
+
+def test_check_portfolio_volume_metrics_none_for_stale_bars() -> None:
+    # Frame ends long before today -> the detector refuses a stale reading.
+    statuses = TechnicalService(
+        _config(), StubFetcher({"AAPL": _frame(120)})
+    ).check_portfolio()
+    status = statuses[0]
+    assert status.volume_z is None
+    assert status.volume_rvol is None
+    assert status.last_volume is not None  # raw volume still reported
+
+
+def test_volume_metrics_detector_failure_is_swallowed(monkeypatch) -> None:
+    import screener_bot.technical as tech
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("detector blew up")
+
+    monkeypatch.setattr(tech, "detect_ticker", boom)
+    statuses = TechnicalService(
+        _config(), StubFetcher({"AAPL": _recent_frame(120)})
+    ).check_portfolio()
+    assert statuses[0].volume_z is None
+    assert statuses[0].volume_rvol is None
+    assert statuses[0].close is not None

@@ -146,6 +146,7 @@ class AlertsConfig(BaseModel):
     near_high_pct: float = 15.0
     near_stop_pct: float = 3.0
     volume_spike_multiple: float = 2.0
+    volume_z_threshold: float = 2.0
     chat_ids: list[int] = Field(default_factory=list)
 
     @field_validator("interval_minutes")
@@ -162,7 +163,7 @@ class AlertsConfig(BaseModel):
             raise ValueError("must be between 0 and 100")
         return value
 
-    @field_validator("volume_spike_multiple")
+    @field_validator("volume_spike_multiple", "volume_z_threshold")
     @classmethod
     def positive_multiple(cls, value: float) -> float:
         if value <= 0:
@@ -312,6 +313,7 @@ DEFAULT_ALERTS = AlertsConfig(
     near_high_pct=15.0,
     near_stop_pct=3.0,
     volume_spike_multiple=2.0,
+    volume_z_threshold=2.0,
 )
 
 DEFAULT_RULESETS: dict[str, Ruleset] = {

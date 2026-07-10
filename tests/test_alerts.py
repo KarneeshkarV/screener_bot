@@ -37,6 +37,8 @@ def _status(
     low: float = 50.0,
     volume: float = 1000.0,
     avg_volume: float = 1000.0,
+    volume_z: float | None = None,
+    volume_rvol: float | None = None,
     stop_loss: float | None = None,
 ) -> TechnicalStatus:
     item = PortfolioItem(symbol="AAPL", market="us", ruleset="x", stop_loss=stop_loss)
@@ -49,6 +51,8 @@ def _status(
     status.low_52w = low
     status.last_volume = volume
     status.avg_volume_20 = avg_volume
+    status.volume_z = volume_z
+    status.volume_rvol = volume_rvol
     return status
 
 
@@ -81,7 +85,17 @@ def test_exit_flip_volume_spike_and_near_high(tmp_path) -> None:
 
     report = AlertService(
         _config(),
-        _StubTechnical([_status(close=180.0, exit_matched=True, volume=3000.0)]),
+        _StubTechnical(
+            [
+                _status(
+                    close=180.0,
+                    exit_matched=True,
+                    volume=3000.0,
+                    volume_z=3.1,
+                    volume_rvol=3.0,
+                )
+            ]
+        ),
         state_path=path,
     ).evaluate()
 
@@ -89,6 +103,8 @@ def test_exit_flip_volume_spike_and_near_high(tmp_path) -> None:
     assert "Exit signal triggered" in report
     assert "Within 15% of 52-week high" in report
     assert "Volume spike" in report
+    assert "3.0× 20d avg" in report
+    assert "(z 3.1)" in report
 
 
 def test_new_52_week_high(tmp_path) -> None:
@@ -151,6 +167,65 @@ def test_alerts_config_defaults() -> None:
     assert config.alerts.interval_minutes == 60
     assert config.alerts.near_high_pct == 15.0
     assert config.alerts.volume_spike_multiple == 2.0
+    assert config.alerts.volume_z_threshold == 2.0
+
+
+def test_volume_spike_fires_on_z_score_alone(tmp_path) -> None:
+    path = tmp_path / "state.json"
+    AlertService(
+        _config(),
+        _StubTechnical([_status(close=100.0, exit_matched=False)]),
+        state_path=path,
+    ).evaluate()
+
+    report = AlertService(
+        _config(),
+        _StubTechnical(
+            [_status(close=100.0, exit_matched=False, volume_z=2.5, volume_rvol=1.4)]
+        ),
+        state_path=path,
+    ).evaluate()
+
+    assert report is not None
+    assert "Volume spike" in report
+    assert "(z 2.5)" in report
+
+
+def test_volume_spike_fires_on_rvol_alone(tmp_path) -> None:
+    path = tmp_path / "state.json"
+    AlertService(
+        _config(),
+        _StubTechnical([_status(close=100.0, exit_matched=False)]),
+        state_path=path,
+    ).evaluate()
+
+    report = AlertService(
+        _config(),
+        _StubTechnical([_status(close=100.0, exit_matched=False, volume_rvol=2.4)]),
+        state_path=path,
+    ).evaluate()
+
+    assert report is not None
+    assert "Volume spike: 2.4× 20d avg" in report
+
+
+def test_high_raw_volume_without_metrics_is_not_a_spike(tmp_path) -> None:
+    path = tmp_path / "state.json"
+    AlertService(
+        _config(),
+        _StubTechnical([_status(close=100.0, exit_matched=False)]),
+        state_path=path,
+    ).evaluate()
+
+    # Raw volume 10x the 20d average, but no detector metrics (e.g. short
+    # history) -> the z/RVOL-based flag must not fire.
+    report = AlertService(
+        _config(),
+        _StubTechnical([_status(close=100.0, exit_matched=False, volume=10_000.0)]),
+        state_path=path,
+    ).evaluate()
+
+    assert report is None or "Volume spike" not in report
 
 
 def test_entry_signal_flip_is_reported(tmp_path) -> None:

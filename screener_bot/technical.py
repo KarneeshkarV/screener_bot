@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
@@ -8,6 +9,7 @@ import pandas as pd
 
 from screener.backtester.data import build_price_fetcher, tv_to_yf
 from screener.backtester.pine import evaluate, parse
+from screener.unusual_volume.detector import detect_ticker
 
 from .config import BotConfig, PortfolioItem, RuleGroup
 from .pricecache import CachedPriceFetcher
@@ -61,7 +63,30 @@ class TechnicalStatus:
     low_52w: float | None = None
     last_volume: float | None = None
     avg_volume_20: float | None = None
+    volume_z: float | None = None
+    volume_rvol: float | None = None
     error: str | None = None
+
+
+def _volume_metrics(
+    ticker: str, bars: pd.DataFrame
+) -> tuple[float | None, float | None]:
+    """Latest 90-day volume z-score and 20-day RVOL for ``bars``.
+
+    Reuses the unusual-volume detector (thresholds bypassed) so the signal
+    math matches ``/uvol`` and the conviction card. Returns ``(None, None)``
+    on insufficient/stale history — never raises — so a data gap simply
+    leaves the alert baseline untouched.
+    """
+    try:
+        event = detect_ticker(ticker, bars, date.today(), min_rvol=0.0, min_z=-1e9)
+    except Exception:  # detector failure must never sink a portfolio check
+        return None, None
+    if event is None:
+        return None, None
+    z = event.z_score if math.isfinite(event.z_score) else None
+    rvol = event.rvol if math.isfinite(event.rvol) else None
+    return z, rvol
 
 
 def _last_value(series: pd.Series) -> Any:
@@ -156,6 +181,7 @@ class TechnicalService:
                 volume = bars["volume"].dropna()
                 if not volume.empty:
                     status.last_volume = float(volume.iloc[-1])
+                    status.volume_z, status.volume_rvol = _volume_metrics(ticker, bars)
 
             ruleset = self.config.rulesets.get(item.ruleset)
             if ruleset is None:

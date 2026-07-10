@@ -32,7 +32,10 @@ def render_price_chart(
 ) -> bytes | None:
     """Render a candlestick chart with EMA overlays and a volume panel.
 
-    Returns PNG bytes, or None if the bars lack the columns needed to draw.
+    ``lookback`` is the number of trailing bars drawn. EMA overlays are
+    computed over the full history first, so short windows still show
+    properly warmed-up lines. Returns PNG bytes, or None if the bars lack
+    the columns needed to draw.
     """
     df = bars.rename(columns=_RENAME)
     if not all(col in df.columns for col in ("Open", "High", "Low", "Close")):
@@ -44,16 +47,20 @@ def render_price_chart(
         return None
 
     df.index = pd.to_datetime(df.index)
-    df = df.sort_index().tail(lookback)
+    df = df.sort_index()
 
-    has_volume = bool("Volume" in df.columns and df["Volume"].notna().any())
-    close = df["Close"]
-    addplots = [
-        mpf.make_addplot(
-            close.ewm(span=span, adjust=False).mean(), color=color, width=1.0
-        )
+    full_close = df["Close"]
+    emas = [
+        (full_close.ewm(span=span, adjust=False).mean(), color)
         for span, color in _EMA_SPANS
-        if len(close) >= span
+        if len(full_close) >= span
+    ]
+
+    df = df.tail(lookback)
+    has_volume = bool("Volume" in df.columns and df["Volume"].notna().any())
+    addplots = [
+        mpf.make_addplot(ema.loc[df.index], color=color, width=1.0)
+        for ema, color in emas
     ]
 
     plot_kwargs: dict = dict(

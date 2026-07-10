@@ -30,6 +30,13 @@ from .formatting import (
     format_portfolio_report,
     split_messages,
 )
+from .insights import (
+    InsightsService,
+    format_conviction_card,
+    format_position_size,
+    format_seasonality,
+    format_unusual_volume,
+)
 from .ownership import OwnershipService
 from .paper.engine import PaperTradingEngine
 from .paper.reporting import (
@@ -51,6 +58,11 @@ HELP_TEXT = (
     "/run_all india ema - run one screener and show all returned rows\n"
     "/check_portfolio - check every configured holding\n"
     "/stock SYMBOL - detailed technicals + chart for any symbol\n"
+    "/chart SYMBOL [1m|3m|6m|1y] [us|india] - price chart with EMA overlays\n"
+    "/conviction SYMBOL [us|india] - composite conviction card\n"
+    "/seasonality SYMBOL [us|india] - monthly seasonality stats\n"
+    "/uvol SYMBOL [us|india] - unusual-volume reading (RVOL/z-score)\n"
+    "/size SYMBOL STOP [risk=1] [capital=1000000] - position sizing\n"
     "/add SYMBOL AVG_PRICE [us|india] [sl=STOP] - add or update a holding\n"
     "/remove SYMBOL - remove a holding\n"
     "/setstop SYMBOL STOP - update a holding's stop-loss\n"
@@ -71,6 +83,29 @@ ADD_USAGE = (
 )
 REMOVE_USAGE = "Usage: /remove SYMBOL"
 SETSTOP_USAGE = "Usage: /setstop SYMBOL STOP"
+CONVICTION_USAGE = (
+    "Usage: /conviction SYMBOL [us|india]\n"
+    "Examples: /conviction AAPL · /conviction NSE:NMDC · /conviction TCS india"
+)
+SEASONALITY_USAGE = (
+    "Usage: /seasonality SYMBOL [us|india]\n"
+    "Examples: /seasonality AAPL · /seasonality TCS india"
+)
+UVOL_USAGE = "Usage: /uvol SYMBOL [us|india]\nExamples: /uvol AAPL · /uvol TCS india"
+CHART_USAGE = (
+    "Usage: /chart SYMBOL [1m|3m|6m|1y] [us|india]\n"
+    "Examples: /chart AAPL · /chart TCS 3m india"
+)
+SIZE_USAGE = (
+    "Usage: /size SYMBOL STOP [risk=1] [capital=1000000]\n"
+    "Examples: /size AAPL 180 · /size NSE:TCS 3300 risk=0.5 capital=2000000"
+)
+
+# Trading-bar lookback per /chart period token.
+CHART_PERIODS = {"1m": 21, "3m": 63, "6m": 126, "1y": 252}
+DEFAULT_CHART_PERIOD = "6m"
+DEFAULT_SIZE_RISK_PCT = 1.0
+DEFAULT_SIZE_CAPITAL = 1_000_000.0
 
 CALLBACK_DETAIL = "d"
 
@@ -82,6 +117,11 @@ BOT_COMMANDS = [
     BotCommand("run_all", "Run all screeners and show current lists"),
     BotCommand("check_portfolio", "Check every configured holding"),
     BotCommand("stock", "Detailed technicals + chart for any symbol"),
+    BotCommand("chart", "Price chart with EMA overlays"),
+    BotCommand("conviction", "Composite conviction card for a symbol"),
+    BotCommand("seasonality", "Monthly seasonality stats for a symbol"),
+    BotCommand("uvol", "Unusual-volume reading for a symbol"),
+    BotCommand("size", "Position sizing from stop and risk budget"),
     BotCommand("add", "Add or update a holding"),
     BotCommand("remove", "Remove a holding"),
     BotCommand("setstop", "Update a holding's stop-loss"),
@@ -118,6 +158,25 @@ def _infer_market(symbol: str) -> str:
     if symbol.endswith((".NS", ".BO")):
         return "india"
     return "us"
+
+
+def _parse_symbol_market(args: list[str]) -> tuple[str, str] | None:
+    """Parse ``SYMBOL [us|india]`` command args; None when invalid.
+
+    The market defaults to :func:`_infer_market` when the optional token is
+    omitted. Any other trailing token is a usage error.
+    """
+    if not args or not args[0].strip():
+        return None
+    symbol = args[0].strip().upper()
+    market: str | None = None
+    for extra in args[1:]:
+        token = extra.lower()
+        if token in {"us", "india"}:
+            market = token
+        else:
+            return None
+    return symbol, market or _infer_market(symbol)
 
 
 def _sync_saved_holding(config: BotConfig, saved: dict) -> None:
@@ -209,6 +268,7 @@ def build_application(
     alert_service: AlertService | None = None,
     portfolio_repo: portfolio_store.PortfolioRepo | None = None,
     paper_engine: PaperTradingEngine | None = None,
+    insights_service: InsightsService | None = None,
 ) -> Application:
     if not settings.telegram_bot_token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is required")
@@ -220,6 +280,8 @@ def build_application(
     alert_service = alert_service or AlertService(config, technical_service)
     portfolio_repo = portfolio_repo or portfolio_store.PortfolioRepo()
     paper_engine = paper_engine or PaperTradingEngine()
+    # Shares the technical service's price cache for on-demand analysis.
+    insights_service = insights_service or InsightsService(technical_service)
     app = Application.builder().token(settings.telegram_bot_token).build()
     notifier = _AdminNotifier(config)
     # Prevents a manual /alerts check and the scheduled job from overlapping.
@@ -395,6 +457,178 @@ def build_application(
         await update.message.reply_text(f"Fetching {symbol}...")
         await _send_detail(update.message, symbol, market)
 
+    async def conviction_cmd(
+        update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        if not (await _guard(config, update) and update.message):
+            return
+        parsed = _parse_symbol_market(list(context.args or []))
+        if parsed is None:
+            await update.message.reply_text(CONVICTION_USAGE)
+            return
+        symbol, market = parsed
+        await update.message.reply_text(f"Computing conviction for {symbol}...")
+        try:
+            card = await asyncio.to_thread(insights_service.conviction, symbol, market)
+        except Exception:
+            logging.exception("conviction card failed for %s", symbol)
+            await update.message.reply_text("Conviction check failed. See logs.")
+            return
+        for message in split_messages(format_conviction_card(card)):
+            await update.message.reply_text(message, parse_mode=ParseMode.HTML)
+
+    async def seasonality_cmd(
+        update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        if not (await _guard(config, update) and update.message):
+            return
+        parsed = _parse_symbol_market(list(context.args or []))
+        if parsed is None:
+            await update.message.reply_text(SEASONALITY_USAGE)
+            return
+        symbol, market = parsed
+        await update.message.reply_text(f"Computing seasonality for {symbol}...")
+        try:
+            _, report = await asyncio.to_thread(
+                insights_service.seasonality, symbol, market
+            )
+        except Exception:
+            logging.exception("seasonality failed for %s", symbol)
+            await update.message.reply_text("Seasonality check failed. See logs.")
+            return
+        if report is None:
+            await update.message.reply_text(f"No price data available for {symbol}.")
+            return
+        for message in split_messages(format_seasonality(symbol, market, report)):
+            await update.message.reply_text(message, parse_mode=ParseMode.HTML)
+
+    async def uvol_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not (await _guard(config, update) and update.message):
+            return
+        parsed = _parse_symbol_market(list(context.args or []))
+        if parsed is None:
+            await update.message.reply_text(UVOL_USAGE)
+            return
+        symbol, market = parsed
+        await update.message.reply_text(f"Checking volume for {symbol}...")
+        try:
+            _, event = await asyncio.to_thread(
+                insights_service.unusual_volume, symbol, market
+            )
+        except Exception:
+            logging.exception("unusual volume check failed for %s", symbol)
+            await update.message.reply_text("Volume check failed. See logs.")
+            return
+        report = format_unusual_volume(symbol, market, event)
+        for message in split_messages(report):
+            await update.message.reply_text(message, parse_mode=ParseMode.HTML)
+
+    def _period_chart_png(
+        symbol: str, market: str | None, lookback: int
+    ) -> bytes | None:
+        _, _, bars = technical_service.bars(symbol, market)
+        if bars is None:
+            return None
+        return render_price_chart(bars, symbol, lookback=lookback)
+
+    async def chart_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not (await _guard(config, update) and update.message):
+            return
+        args = list(context.args or [])
+        if not args or not args[0].strip():
+            await update.message.reply_text(CHART_USAGE)
+            return
+        symbol = args[0].strip().upper()
+        period = DEFAULT_CHART_PERIOD
+        market: str | None = None
+        for extra in args[1:]:
+            token = extra.lower()
+            if token in CHART_PERIODS:
+                period = token
+            elif token in {"us", "india"}:
+                market = token
+            else:
+                await update.message.reply_text(CHART_USAGE)
+                return
+        await update.message.reply_text(f"Rendering {period} chart for {symbol}...")
+        try:
+            png = await asyncio.to_thread(
+                _period_chart_png, symbol, market, CHART_PERIODS[period]
+            )
+        except Exception:
+            logging.exception("chart render failed for %s", symbol)
+            await update.message.reply_text("Chart failed. See logs.")
+            return
+        if png is None:
+            await update.message.reply_text(f"No price data available for {symbol}.")
+            return
+        try:
+            await update.message.reply_photo(photo=png)
+        except Exception:
+            logging.exception("sending chart failed for %s", symbol)
+            await update.message.reply_text("Chart failed. See logs.")
+
+    async def size_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not (await _guard(config, update) and update.message):
+            return
+        args = list(context.args or [])
+        if len(args) < 2 or not args[0].strip():
+            await update.message.reply_text(SIZE_USAGE)
+            return
+        symbol = args[0].strip().upper()
+        stop = _parse_positive(args[1])
+        if stop is None:
+            await update.message.reply_text("STOP must be a positive number.")
+            return
+        risk_pct = DEFAULT_SIZE_RISK_PCT
+        capital = DEFAULT_SIZE_CAPITAL
+        for extra in args[2:]:
+            token = extra.lower()
+            if token.startswith("risk="):
+                parsed_risk = _parse_positive(token[5:])
+                if parsed_risk is None or parsed_risk >= 100:
+                    await update.message.reply_text(
+                        "risk must be a positive percent below 100."
+                    )
+                    return
+                risk_pct = parsed_risk
+            elif token.startswith("capital="):
+                parsed_capital = _parse_positive(token[8:])
+                if parsed_capital is None:
+                    await update.message.reply_text(
+                        "capital must be a positive number."
+                    )
+                    return
+                capital = parsed_capital
+            else:
+                await update.message.reply_text(SIZE_USAGE)
+                return
+        await update.message.reply_text(f"Sizing {symbol}...")
+        try:
+            status = await asyncio.to_thread(technical_service.detail, symbol, None)
+        except Exception:
+            logging.exception("position sizing failed for %s", symbol)
+            await update.message.reply_text("Position sizing failed. See logs.")
+            return
+        if status.close is None:
+            await update.message.reply_text(f"No price data available for {symbol}.")
+            return
+        if stop >= status.close:
+            await update.message.reply_text(
+                f"STOP must be below the current price ({status.close:.2f})."
+            )
+            return
+        report = format_position_size(
+            symbol,
+            status.market or _infer_market(symbol),
+            status.close,
+            stop,
+            risk_pct,
+            capital,
+            status.atr14,
+        )
+        await update.message.reply_text(report, parse_mode=ParseMode.HTML)
+
     async def add_holding(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not (await _guard(config, update) and update.message):
             return
@@ -559,6 +793,11 @@ def build_application(
     app.add_handler(CommandHandler("run_all", run_all))
     app.add_handler(CommandHandler("check_portfolio", check_portfolio))
     app.add_handler(CommandHandler("stock", stock))
+    app.add_handler(CommandHandler("chart", chart_cmd))
+    app.add_handler(CommandHandler("conviction", conviction_cmd))
+    app.add_handler(CommandHandler("seasonality", seasonality_cmd))
+    app.add_handler(CommandHandler("uvol", uvol_cmd))
+    app.add_handler(CommandHandler("size", size_cmd))
     app.add_handler(CommandHandler("add", add_holding))
     app.add_handler(CommandHandler("remove", remove_holding))
     app.add_handler(CommandHandler("setstop", set_stop))

@@ -130,7 +130,9 @@ def _run_promoter_buys(command: ScreenerCommandConfig) -> list[dict[str, str]]:
     if universe.empty:
         return []
 
-    yf_df = fetch_yfinance_insiders(universe, market, max_workers=workers, refresh=False)
+    yf_df = fetch_yfinance_insiders(
+        universe, market, max_workers=workers, refresh=False
+    )
     if market == "india":
         os_df = fetch_openscreener_promoters(
             universe, max_workers=workers, refresh=False
@@ -142,7 +144,9 @@ def _run_promoter_buys(command: ScreenerCommandConfig) -> list[dict[str, str]]:
                 os_df.merge(yf_df, on="name", how="left") if not yf_df.empty else os_df
             )
     else:
-        fmp_df = fetch_fmp_insiders(universe, market, max_workers=workers, refresh=False)
+        fmp_df = fetch_fmp_insiders(
+            universe, market, max_workers=workers, refresh=False
+        )
         if fmp_df.empty:
             insiders = yf_df
         elif yf_df.empty:
