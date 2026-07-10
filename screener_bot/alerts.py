@@ -9,12 +9,13 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from . import state_store
-from .config import BotConfig
+from .config import BotConfig, PortfolioItem
 from .technical import TechnicalService, TechnicalStatus
 
 logger = logging.getLogger(__name__)
 
 STATE_KEY = "alert_state"
+WATCHLIST_STATE_KEY = "watchlist_alert_state"
 
 # Attention banners prepended to the report when a stop-loss event fires, so a
 # breach is impossible to miss while scrolling. Hit (breached) outranks near.
@@ -36,6 +37,7 @@ class AlertService:
         config: BotConfig,
         technical_service: TechnicalService | None = None,
         state_path: Path | str | None = None,
+        watchlist_state_path: Path | str | None = None,
     ) -> None:
         self.config = config
         self.technical_service = technical_service or TechnicalService(config)
@@ -44,6 +46,14 @@ class AlertService:
             if state_path is not None
             else Path.home() / ".screener_bot" / "alert_state.json"
         )
+        self.watchlist_state_path = (
+            Path(watchlist_state_path)
+            if watchlist_state_path is not None
+            else Path.home() / ".screener_bot" / "watchlist_alert_state.json"
+        )
+        # (symbol, market) pairs that produced a section on the most recent
+        # evaluate/evaluate_watchlist call, used to build inline action buttons.
+        self.last_changed: list[tuple[str, str]] = []
 
     def chat_ids(self) -> list[int]:
         return self.config.alerts.chat_ids or self.config.telegram.allowed_chat_ids
@@ -51,9 +61,42 @@ class AlertService:
     def evaluate(self) -> str | None:
         """Run a check and return a report of changes, or None if nothing changed."""
         statuses = self.technical_service.check_portfolio()
-        prev = self._load_state()
+        return self._evaluate(
+            statuses, STATE_KEY, self.state_path, "🔔 Alerts", watchlist=False
+        )
+
+    def evaluate_watchlist(self, items: list[PortfolioItem]) -> str | None:
+        """Diff a lightweight alert subset for watchlist symbols.
+
+        Uses its own baseline (a separate state key/file) so it never pollutes
+        the portfolio alert state, and only reports entry signals, 52-week
+        high/low moves and volume spikes (no exit/stop alerts).
+        """
+        if not items:
+            self.last_changed = []
+            return None
+        statuses = self.technical_service.check_items(items)
+        return self._evaluate(
+            statuses,
+            WATCHLIST_STATE_KEY,
+            self.watchlist_state_path,
+            "🔔 Watchlist",
+            watchlist=True,
+        )
+
+    def _evaluate(
+        self,
+        statuses: list[TechnicalStatus],
+        state_key: str,
+        state_path: Path,
+        title: str,
+        *,
+        watchlist: bool,
+    ) -> str | None:
+        prev = self._load_state(state_key, state_path)
         new_state: dict[str, dict] = {}
         sections: list[str] = []
+        changed: list[tuple[str, str]] = []
         stop_hit = False
         stop_near = False
 
@@ -71,15 +114,18 @@ class AlertService:
             if old is None:
                 continue  # silent baseline for a newly seen holding
 
-            lines = self._diff(status, old, cur)
+            lines = self._diff(status, old, cur, watchlist=watchlist)
             if lines:
                 sections.append(self._format_holding(status, lines))
-            if cur["at_stop"] and not old.get("at_stop"):
-                stop_hit = True
-            elif cur["near_stop"] and not old.get("near_stop"):
-                stop_near = True
+                changed.append((status.item.symbol, status.item.market))
+            if not watchlist:
+                if cur["at_stop"] and not old.get("at_stop"):
+                    stop_hit = True
+                elif cur["near_stop"] and not old.get("near_stop"):
+                    stop_near = True
 
-        self._save_state(new_state)
+        self._save_state(new_state, state_key, state_path)
+        self.last_changed = changed
 
         if not sections:
             return None
@@ -91,7 +137,7 @@ class AlertService:
             header += [_STOP_HIT_BANNER, ""]
         elif stop_near:
             header += [_STOP_NEAR_BANNER, ""]
-        header.append(f"<b>🔔 Alerts</b> <i>{escape(timestamp)}</i>")
+        header.append(f"<b>{title}</b> <i>{escape(timestamp)}</i>")
         return "\n".join([*header, "", *sections])
 
     def _compute_flags(self, status: TechnicalStatus) -> dict:
@@ -141,10 +187,20 @@ class AlertService:
             "at_stop": at_stop,
         }
 
-    def _diff(self, status: TechnicalStatus, old: dict, cur: dict) -> list[str]:
+    def _diff(
+        self,
+        status: TechnicalStatus,
+        old: dict,
+        cur: dict,
+        *,
+        watchlist: bool = False,
+    ) -> list[str]:
         lines: list[str] = []
 
-        if (
+        # Watchlist symbols get a lightweight subset (entry signal + 52-week
+        # high/low + volume spike); exit signals and stop-loss alerts are
+        # portfolio-only.
+        if not watchlist and (
             cur["exit"] is not None
             and old.get("exit") is not None
             and cur["exit"] != old.get("exit")
@@ -163,9 +219,9 @@ class AlertService:
 
         cur_symbol = self._currency(status)
         stop = status.item.stop_loss
-        if cur["at_stop"] and not old.get("at_stop"):
+        if not watchlist and cur["at_stop"] and not old.get("at_stop"):
             lines.append(f"🛑 Stop-loss hit ({cur_symbol}{stop:.2f})")
-        elif cur["near_stop"] and not old.get("near_stop"):
+        elif not watchlist and cur["near_stop"] and not old.get("near_stop"):
             gap = (status.close - stop) / stop * 100 if stop else 0.0
             lines.append(
                 f"⚠️ Approaching stop-loss {cur_symbol}{stop:.2f} (+{gap:.1f}% above)"
@@ -216,11 +272,11 @@ class AlertService:
     def _currency(status: TechnicalStatus) -> str:
         return "₹" if status.item.market == "india" else "$"
 
-    def _load_state(self) -> dict[str, dict]:
+    def _load_state(self, state_key: str, state_path: Path) -> dict[str, dict]:
         # Prefer Turso; fall back to the local file when it is unconfigured,
         # empty, or unreadable. The first run after deploying with Turso reads
         # the pre-existing local baseline and migrates it on the next save.
-        raw = state_store.load(STATE_KEY)
+        raw = state_store.load(state_key)
         if raw is not None:
             try:
                 data = json.loads(raw)
@@ -228,11 +284,11 @@ class AlertService:
                 data = None
             if data is not None:
                 return self._coerce_state(data)
-        return self._read_state_file()
+        return self._read_state_file(state_path)
 
-    def _read_state_file(self) -> dict[str, dict]:
+    def _read_state_file(self, state_path: Path) -> dict[str, dict]:
         try:
-            with self.state_path.open("r", encoding="utf-8") as fh:
+            with state_path.open("r", encoding="utf-8") as fh:
                 raw = json.load(fh)
         except (FileNotFoundError, json.JSONDecodeError, OSError):
             return {}
@@ -248,22 +304,22 @@ class AlertService:
             if isinstance(symbol, str) and isinstance(flags, dict)
         }
 
-    def _save_state(self, state: dict[str, dict]) -> None:
-        self._write_state_file(state)
+    def _save_state(
+        self, state: dict[str, dict], state_key: str, state_path: Path
+    ) -> None:
+        self._write_state_file(state, state_path)
         # Best-effort mirror to Turso so redeploys keep the baseline; failures
         # are swallowed inside state_store and never crash an alert run.
-        state_store.save(STATE_KEY, json.dumps(state, sort_keys=True))
+        state_store.save(state_key, json.dumps(state, sort_keys=True))
 
-    def _write_state_file(self, state: dict[str, dict]) -> None:
+    def _write_state_file(self, state: dict[str, dict], state_path: Path) -> None:
         # Write to a temp file and atomically replace so a crash mid-write can
         # never leave a truncated/corrupt state file behind.
-        tmp_path = self.state_path.with_name(self.state_path.name + ".tmp")
+        tmp_path = state_path.with_name(state_path.name + ".tmp")
         try:
-            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.parent.mkdir(parents=True, exist_ok=True)
             with tmp_path.open("w", encoding="utf-8") as fh:
                 json.dump(state, fh, indent=2, sort_keys=True)
-            os.replace(tmp_path, self.state_path)
+            os.replace(tmp_path, state_path)
         except OSError as exc:
-            logger.warning(
-                "could not persist alert state to %s: %s", self.state_path, exc
-            )
+            logger.warning("could not persist alert state to %s: %s", state_path, exc)

@@ -93,17 +93,59 @@ class StubScreener:
 
 
 class StubAlert:
-    def __init__(self, *, report=None, raises=False):
+    def __init__(self, *, report=None, watch_report=None, raises=False):
         self.report = report
+        self.watch_report = watch_report
         self.raises = raises
+        self.last_changed: list[tuple[str, str]] = []
+        self.watchlist_calls: list = []
 
     def evaluate(self):
         if self.raises:
             raise RuntimeError("boom")
+        self.last_changed = [("AAPL", "us")] if self.report else []
         return self.report
+
+    def evaluate_watchlist(self, items):
+        self.watchlist_calls.append(list(items))
+        if self.raises:
+            raise RuntimeError("boom")
+        self.last_changed = [("TSLA", "us")] if self.watch_report else []
+        return self.watch_report
 
     def chat_ids(self):
         return [1]
+
+
+class StubWatchlist:
+    def __init__(self, *, entries=None, raises=False):
+        self.entries = list(entries or [])
+        self.raises = raises
+        self.add_calls: list = []
+        self.remove_calls: list = []
+
+    def list_entries(self):
+        if self.raises:
+            raise RuntimeError("boom")
+        return list(self.entries)
+
+    def add(self, symbol, market):
+        self.add_calls.append((symbol, market))
+        if self.raises:
+            raise RuntimeError("boom")
+        if any(e["symbol"] == symbol for e in self.entries):
+            return False
+        self.entries.append({"symbol": symbol, "market": market})
+        return True
+
+    def remove(self, symbol):
+        self.remove_calls.append(symbol)
+        if self.raises:
+            raise RuntimeError("boom")
+        kept = [e for e in self.entries if e["symbol"] != symbol]
+        changed = len(kept) != len(self.entries)
+        self.entries = kept
+        return changed
 
 
 def _settings(token="123:ABC") -> EnvSettings:
@@ -145,6 +187,7 @@ def _build(
     screener=None,
     alert=None,
     insights=None,
+    watchlist=None,
 ):
     return build_application(
         _settings(),
@@ -154,6 +197,7 @@ def _build(
         screener or StubScreener(),
         alert or StubAlert(),
         insights_service=insights or StubInsights(),
+        watchlist_store=watchlist or StubWatchlist(),
     )
 
 
@@ -1209,3 +1253,264 @@ def test_size_command_failure_reports_error() -> None:
     update = make_update()
     run(handler(app, "size")(update, make_context(args=["AAPL", "90"])))
     assert "Position sizing failed. See logs." in texts(update.message)
+
+
+# --- watchlist commands ------------------------------------------------------
+
+
+def test_watchlist_commands_are_registered() -> None:
+    for fragment in ("/watch", "/unwatch", "/watchlist"):
+        assert fragment in HELP_TEXT
+    names = {command.command for command in BOT_COMMANDS}
+    assert {"watch", "unwatch", "watchlist"} <= names
+    app = _build()
+    for command in ("watch", "unwatch", "watchlist"):
+        assert handler(app, command) is not None
+
+
+def test_watch_adds_and_infers_market() -> None:
+    wl = StubWatchlist()
+    app = _build(watchlist=wl)
+    update = make_update()
+    run(handler(app, "watch")(update, make_context(args=["aapl"])))
+    assert wl.add_calls == [("AAPL", "us")]
+    assert "Watching AAPL (us)" in texts(update.message)[0]
+
+
+def test_watch_with_market_token() -> None:
+    wl = StubWatchlist()
+    app = _build(watchlist=wl)
+    update = make_update()
+    run(handler(app, "watch")(update, make_context(args=["tcs", "india"])))
+    assert wl.add_calls == [("TCS", "india")]
+
+
+def test_watch_duplicate_is_reported() -> None:
+    wl = StubWatchlist(entries=[{"symbol": "AAPL", "market": "us"}])
+    app = _build(watchlist=wl)
+    update = make_update()
+    run(handler(app, "watch")(update, make_context(args=["AAPL"])))
+    assert "already on the watchlist" in texts(update.message)[0]
+
+
+def test_watch_usage_and_bad_token() -> None:
+    app = _build()
+    update = make_update()
+    run(handler(app, "watch")(update, make_context()))
+    assert "Usage: /watch" in texts(update.message)[0]
+
+    update = make_update()
+    run(handler(app, "watch")(update, make_context(args=["AAPL", "bogus"])))
+    assert "Usage: /watch" in texts(update.message)[0]
+
+
+def test_watch_reports_store_failure() -> None:
+    app = _build(watchlist=StubWatchlist(raises=True))
+    update = make_update()
+    run(handler(app, "watch")(update, make_context(args=["AAPL"])))
+    assert "Watchlist update failed. See logs." in texts(update.message)
+
+
+def test_watch_unauthorized() -> None:
+    wl = StubWatchlist()
+    app = _build(watchlist=wl)
+    update = make_update(chat_id=999)
+    run(handler(app, "watch")(update, make_context(args=["AAPL"])))
+    update.message.reply_text.assert_awaited_once_with("Unauthorized chat.")
+    assert wl.add_calls == []
+
+
+def test_unwatch_removes_present_symbol() -> None:
+    wl = StubWatchlist(entries=[{"symbol": "AAPL", "market": "us"}])
+    app = _build(watchlist=wl)
+    update = make_update()
+    run(handler(app, "unwatch")(update, make_context(args=["aapl"])))
+    assert wl.remove_calls == ["AAPL"]
+    assert "Removed AAPL" in texts(update.message)[0]
+
+
+def test_unwatch_absent_symbol() -> None:
+    app = _build(watchlist=StubWatchlist())
+    update = make_update()
+    run(handler(app, "unwatch")(update, make_context(args=["ZZZ"])))
+    assert "not on the watchlist" in texts(update.message)[0]
+
+
+def test_unwatch_usage_without_args() -> None:
+    app = _build()
+    update = make_update()
+    run(handler(app, "unwatch")(update, make_context()))
+    assert "Usage: /unwatch" in texts(update.message)[0]
+
+
+def test_watchlist_lists_one_line_quotes() -> None:
+    wl = StubWatchlist(entries=[{"symbol": "AAPL", "market": "us"}])
+    detail = DetailStatus(
+        symbol="AAPL", market="us", close=190.0, daily_change_pct=1.25
+    )
+    app = _build(watchlist=wl, technical=StubTechnical(detail=detail))
+    update = make_update()
+    run(handler(app, "watchlist")(update, make_context()))
+    sent = texts(update.message)
+    assert sent[0] == "Fetching watchlist..."
+    body = "\n".join(sent[1:])
+    assert "AAPL" in body and "190.00" in body and "+1.25%" in body
+
+
+def test_watchlist_empty_message() -> None:
+    app = _build(watchlist=StubWatchlist())
+    update = make_update()
+    run(handler(app, "watchlist")(update, make_context()))
+    assert any("Watchlist is empty" in t for t in texts(update.message))
+
+
+def test_watchlist_handles_missing_quote_data() -> None:
+    wl = StubWatchlist(entries=[{"symbol": "AAPL", "market": "us"}])
+    detail = DetailStatus(symbol="AAPL", market="us", error="No price data available")
+    app = _build(watchlist=wl, technical=StubTechnical(detail=detail))
+    update = make_update()
+    run(handler(app, "watchlist")(update, make_context()))
+    assert any("no data" in t for t in texts(update.message))
+
+
+def test_watchlist_reports_store_failure() -> None:
+    app = _build(watchlist=StubWatchlist(raises=True))
+    update = make_update()
+    run(handler(app, "watchlist")(update, make_context()))
+    assert "Watchlist check failed. See logs." in texts(update.message)
+
+
+# --- alert inline keyboards --------------------------------------------------
+
+
+def test_alerts_command_attaches_action_keyboard() -> None:
+    app = _build(alert=StubAlert(report="<b>Alerts</b> changed"))
+    update = make_update()
+    run(handler(app, "alerts")(update, make_context()))
+    markups = [
+        call.kwargs.get("reply_markup")
+        for call in update.message.reply_text.await_args_list
+    ]
+    assert any(markup is not None for markup in markups)
+
+
+def test_alerts_command_includes_watchlist_alerts() -> None:
+    alert = StubAlert(report=None, watch_report="<b>Watchlist</b> up")
+    wl = StubWatchlist(entries=[{"symbol": "TSLA", "market": "us"}])
+    app = _build(alert=alert, watchlist=wl)
+    update = make_update()
+    run(handler(app, "alerts")(update, make_context()))
+    sent = texts(update.message)
+    assert any("Watchlist" in t for t in sent)
+    assert alert.watchlist_calls  # evaluate_watchlist was invoked
+
+
+def test_alert_keyboard_caps_and_pairs_chart_detail() -> None:
+    changed = [(f"S{i}", "us") for i in range(10)]
+    rows = botmod._alert_keyboard(changed).inline_keyboard
+    assert len(rows) == botmod._ALERT_BUTTON_LIMIT
+    assert len(rows[0]) == 2
+    assert rows[0][0].callback_data.startswith("c|us|S0")
+    assert rows[0][1].callback_data.startswith("d|us|S0")
+
+
+def test_alert_keyboard_empty_is_none() -> None:
+    assert botmod._alert_keyboard([]) is None
+
+
+# --- screener delta keyboard -------------------------------------------------
+
+
+def test_screener_keyboard_caps_and_labels() -> None:
+    service = SimpleNamespace(last_added=[(f"SYM{i}", "us") for i in range(8)])
+    rows = botmod._screener_keyboard(service).inline_keyboard
+    assert len(rows) == botmod._SCREENER_BUTTON_LIMIT
+    assert rows[0][0].callback_data.startswith("w|us|SYM0")
+    assert rows[0][1].callback_data.startswith("cv|us|SYM0")
+
+
+def test_screener_keyboard_none_when_empty() -> None:
+    assert botmod._screener_keyboard(SimpleNamespace(last_added=[])) is None
+    assert botmod._screener_keyboard(SimpleNamespace()) is None
+
+
+def test_callback_data_never_exceeds_64_bytes() -> None:
+    long_symbol = "NSE:" + "X" * 90
+    for action in ("c", "d", "w", "cv"):
+        data = botmod._callback_data(action, "india", long_symbol)
+        assert len(data.encode("utf-8")) <= 64
+
+
+# --- unified callback dispatcher ---------------------------------------------
+
+
+def test_callback_chart_path(monkeypatch) -> None:
+    monkeypatch.setattr(botmod, "render_price_chart", lambda *a, **k: b"PNGDATA")
+    app = _build(technical=StubTechnical(bars=("us", "AAPL", _chart_bars())))
+    update = make_update(callback_data="c|us|AAPL")
+    run(callback_handler(app)(update, make_context()))
+    update.callback_query.answer.assert_awaited()
+    update.callback_query.message.reply_photo.assert_awaited_once()
+
+
+def test_callback_chart_no_data() -> None:
+    app = _build(technical=StubTechnical(bars=(None, None, None)))
+    update = make_update(callback_data="c|us|AAPL")
+    run(callback_handler(app)(update, make_context()))
+    assert any(
+        "No price data available" in call.args[0]
+        for call in update.callback_query.message.reply_text.await_args_list
+    )
+
+
+def test_callback_conviction_path() -> None:
+    insights = StubInsights(card=_conviction_card())
+    app = _build(insights=insights)
+    update = make_update(callback_data="cv|us|AAPL")
+    run(callback_handler(app)(update, make_context()))
+    assert insights.calls == [("conviction", "AAPL", "us")]
+    assert update.callback_query.message.reply_text.await_count >= 1
+
+
+def test_callback_watch_path() -> None:
+    wl = StubWatchlist()
+    app = _build(watchlist=wl)
+    update = make_update(callback_data="w|us|AAPL")
+    run(callback_handler(app)(update, make_context()))
+    assert wl.add_calls == [("AAPL", "us")]
+    assert any(
+        "Watching AAPL" in call.args[0]
+        for call in update.callback_query.message.reply_text.await_args_list
+    )
+
+
+def test_callback_watch_infers_market_when_blank() -> None:
+    wl = StubWatchlist()
+    app = _build(watchlist=wl)
+    update = make_update(callback_data="w||NSE:TCS")
+    run(callback_handler(app)(update, make_context()))
+    assert wl.add_calls == [("NSE:TCS", "india")]
+
+
+def test_callback_malformed_two_parts_ignored() -> None:
+    app = _build()
+    update = make_update(callback_data="c|us")
+    run(callback_handler(app)(update, make_context()))
+    update.callback_query.answer.assert_awaited()
+    update.callback_query.message.reply_text.assert_not_awaited()
+
+
+def test_callback_unknown_action_ignored() -> None:
+    app = _build()
+    update = make_update(callback_data="zz|us|AAPL")
+    run(callback_handler(app)(update, make_context()))
+    update.callback_query.answer.assert_awaited()
+    update.callback_query.message.reply_text.assert_not_awaited()
+
+
+def test_callback_empty_symbol_ignored() -> None:
+    app = _build()
+    update = make_update(callback_data="d|us|")
+    run(callback_handler(app)(update, make_context()))
+    update.callback_query.answer.assert_awaited()
+    update.callback_query.message.reply_text.assert_not_awaited()

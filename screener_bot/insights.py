@@ -73,7 +73,9 @@ class InsightsService:
             symbol, market, date.today(), self.price_fetcher, refresh=False
         )
 
-    def seasonality(self, symbol: str, market: str) -> tuple[str, SeasonalityReport | None]:
+    def seasonality(
+        self, symbol: str, market: str
+    ) -> tuple[str, SeasonalityReport | None]:
         yf_symbol, bars = self._fetch_bars(symbol, market, _SEASONALITY_DAYS)
         if bars is None:
             return yf_symbol, None
@@ -87,9 +89,7 @@ class InsightsService:
         if bars is None:
             return yf_symbol, None
         # Thresholds bypassed so a reading is always returned for display.
-        event = detect_ticker(
-            yf_symbol, bars, date.today(), min_rvol=0.0, min_z=-1e9
-        )
+        event = detect_ticker(yf_symbol, bars, date.today(), min_rvol=0.0, min_z=-1e9)
         return yf_symbol, event
 
 
@@ -125,9 +125,7 @@ def _pct(value: float) -> str:
     return f"{value * 100:+.2f}%"
 
 
-def format_seasonality(
-    ticker: str, market: str, report: SeasonalityReport
-) -> str:
+def format_seasonality(ticker: str, market: str, report: SeasonalityReport) -> str:
     lines = [
         f"<b>📅 Seasonality — {escape(ticker)}</b> {_flag(market)}",
         f"<i>{report.start} → {report.end}</i>",
@@ -169,8 +167,7 @@ def format_unusual_volume(ticker: str, market: str, event: Event | None) -> str:
     z_note = f"{event.z_score:.1f}" if math.isfinite(event.z_score) else "n/a"
     lines.append(f"<b>Z-score 90d:</b> {z_note}")
     lines.append(
-        f"<b>Direction:</b> {escape(event.direction)} "
-        f"<i>({escape(event.strength)})</i>"
+        f"<b>Direction:</b> {escape(event.direction)} <i>({escape(event.strength)})</i>"
     )
     lines.append(
         f"<b>Volume:</b> {event.volume:,.0f}  "
@@ -210,5 +207,7 @@ def format_position_size(
     ]
     if atr14 is not None and price:
         atr_pct = atr14 / price * 100.0
-        lines.append(f"<b>ATR 14:</b> {cur}{atr14:,.2f}  <i>({atr_pct:.2f}% of price)</i>")
+        lines.append(
+            f"<b>ATR 14:</b> {cur}{atr14:,.2f}  <i>({atr_pct:.2f}% of price)</i>"
+        )
     return "\n".join(lines)

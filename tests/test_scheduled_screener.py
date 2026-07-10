@@ -580,6 +580,46 @@ def test_in_process_success_delta(tmp_path, monkeypatch) -> None:
     }
 
 
+def test_last_added_records_added_symbols_with_market(tmp_path, monkeypatch) -> None:
+    _isolate_local_only(monkeypatch)
+    monkeypatch.setattr(
+        scheduled_module.screener_runner,
+        "run",
+        lambda command: [{"name": "AAA"}, {"name": "BBB"}],
+    )
+    config = _cfg(commands=[_screen_cmd(market="india")])
+    service = ScheduledScreenerService(config, tmp_path / "s.json")
+    run(service.run())
+    assert service.last_added == [("AAA", "india"), ("BBB", "india")]
+
+
+def test_last_added_reset_on_full_list(tmp_path, monkeypatch) -> None:
+    _isolate_local_only(monkeypatch)
+    monkeypatch.setattr(
+        scheduled_module.screener_runner, "run", lambda command: [{"name": "AAA"}]
+    )
+    config = _cfg(commands=[_screen_cmd()])
+    service = ScheduledScreenerService(config, tmp_path / "s.json")
+    run(service.run())
+    assert service.last_added  # delta run populated it
+    run(service.run(full_list=True))
+    assert service.last_added == []  # full-list run carries no delta buttons
+
+
+def test_send_screener_report_attaches_keyboard(tmp_path, monkeypatch) -> None:
+    _isolate_local_only(monkeypatch)
+    monkeypatch.setattr(
+        scheduled_module.screener_runner, "run", lambda command: [{"name": "AAA"}]
+    )
+    config = _cfg(commands=[_screen_cmd()])
+    service = ScheduledScreenerService(config, tmp_path / "s.json")
+    ctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+    sentinel = object()
+    run(send_screener_report(ctx, service, keyboard_factory=lambda svc: sentinel))
+    last = ctx.bot.send_message.await_args_list[-1].kwargs
+    assert last["reply_markup"] is sentinel
+
+
 def test_in_process_delta_between_runs(tmp_path, monkeypatch) -> None:
     _isolate_local_only(monkeypatch)
     path = tmp_path / "s.json"

@@ -143,13 +143,21 @@ class TechnicalService:
         self.price_fetcher = price_fetcher or CachedPriceFetcher(build_price_fetcher())
 
     def check_portfolio(self) -> list[TechnicalStatus]:
+        return self.check_items(self.config.portfolio)
+
+    def check_items(self, items: list[PortfolioItem]) -> list[TechnicalStatus]:
+        """Evaluate technicals and rulesets for an arbitrary list of holdings.
+
+        Shares the price cache with the portfolio check so watchlist symbols do
+        not double-fetch when they overlap the hourly alert run.
+        """
         end = date.today() + timedelta(days=1)
         start = end - timedelta(days=370)
-        tickers = [tv_to_yf(item.symbol, item.market) for item in self.config.portfolio]
+        tickers = [tv_to_yf(item.symbol, item.market) for item in items]
         frames = self.price_fetcher.fetch(tickers, start, end)
 
         statuses: list[TechnicalStatus] = []
-        for item, ticker in zip(self.config.portfolio, tickers, strict=True):
+        for item, ticker in zip(items, tickers, strict=True):
             bars = frames.get(ticker)
             status = TechnicalStatus(item=item, ticker=ticker)
             if bars is None or bars.empty:

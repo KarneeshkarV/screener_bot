@@ -27,6 +27,9 @@ class _StubTechnical:
     def check_portfolio(self) -> list[TechnicalStatus]:
         return self._statuses
 
+    def check_items(self, items) -> list[TechnicalStatus]:
+        return self._statuses
+
 
 def _status(
     *,
@@ -501,6 +504,158 @@ def test_load_state_falls_back_when_turso_blob_is_invalid_json(
     ).evaluate()
     assert report is not None
     assert "Exit signal triggered" in report
+
+
+# --- watchlist alerts -------------------------------------------------------
+
+
+_WATCH_ITEMS = [PortfolioItem(symbol="AAPL", market="us", ruleset="x")]
+
+
+def _watchlist_service(statuses, tmp_path, name="wl_state.json"):
+    return AlertService(
+        _config(),
+        _StubTechnical(statuses),
+        state_path=tmp_path / "portfolio_state.json",
+        watchlist_state_path=tmp_path / name,
+    )
+
+
+def test_watchlist_first_run_is_silent_baseline(tmp_path) -> None:
+    service = _watchlist_service([_status(close=100.0, exit_matched=False)], tmp_path)
+    assert service.evaluate_watchlist(_WATCH_ITEMS) is None
+
+
+def test_watchlist_empty_items_returns_none(tmp_path) -> None:
+    service = _watchlist_service([], tmp_path)
+    assert service.evaluate_watchlist([]) is None
+    assert service.last_changed == []
+
+
+def test_watchlist_reports_entry_high_and_volume_only(tmp_path) -> None:
+    path = tmp_path / "wl.json"
+    _watchlist_service(
+        [_status(close=100.0, exit_matched=True, entry_matched=False)],
+        tmp_path,
+        "wl.json",
+    ).evaluate_watchlist(_WATCH_ITEMS)
+
+    report = _watchlist_service(
+        [
+            _status(
+                close=205.0,
+                exit_matched=False,  # exit flip must NOT be reported
+                entry_matched=True,
+                high=205.0,
+                volume_rvol=3.0,
+            )
+        ],
+        tmp_path,
+        "wl.json",
+    ).evaluate_watchlist(_WATCH_ITEMS)
+
+    assert report is not None
+    assert "Watchlist" in report
+    assert "Entry signal triggered" in report
+    assert "New 52-week high" in report
+    assert "Volume spike" in report
+    # Exit signal is portfolio-only, never in the watchlist subset.
+    assert "Exit signal" not in report
+    assert path.exists()
+
+
+def test_watchlist_ignores_stop_alerts(tmp_path) -> None:
+    # Even with a stop configured, watchlist diffs never emit stop lines.
+    item = PortfolioItem(symbol="AAPL", market="us", ruleset="x", stop_loss=100.0)
+    base = TechnicalStatus(item=item, ticker="AAPL")
+    base.close = 120.0
+    base.entry = RuleStatus(True)
+    base.exit = RuleStatus(False)
+    base.high_52w = 200.0
+    base.low_52w = 50.0
+    _watchlist_service([base], tmp_path, "wl.json").evaluate_watchlist(_WATCH_ITEMS)
+
+    hit = TechnicalStatus(item=item, ticker="AAPL")
+    hit.close = 99.0
+    hit.entry = RuleStatus(True)
+    hit.exit = RuleStatus(False)
+    hit.high_52w = 200.0
+    hit.low_52w = 50.0
+    report = _watchlist_service([hit], tmp_path, "wl.json").evaluate_watchlist(
+        _WATCH_ITEMS
+    )
+    assert report is None or "stop-loss" not in report.lower()
+
+
+def test_watchlist_gap_preserves_baseline(tmp_path) -> None:
+    _watchlist_service(
+        [_status(close=100.0, exit_matched=False, entry_matched=False)],
+        tmp_path,
+        "wl.json",
+    ).evaluate_watchlist(_WATCH_ITEMS)
+
+    error_status = TechnicalStatus(
+        item=PortfolioItem(symbol="AAPL", market="us", ruleset="x"),
+        ticker="AAPL",
+        error="No price data available",
+    )
+    gap = _watchlist_service([error_status], tmp_path, "wl.json").evaluate_watchlist(
+        _WATCH_ITEMS
+    )
+    assert gap is None
+
+    resumed = _watchlist_service(
+        [_status(close=100.0, exit_matched=False, entry_matched=True)],
+        tmp_path,
+        "wl.json",
+    ).evaluate_watchlist(_WATCH_ITEMS)
+    assert resumed is not None
+    assert "Entry signal triggered" in resumed
+
+
+def test_watchlist_uses_separate_state_key(tmp_path, monkeypatch) -> None:
+    saved: dict[str, str] = {}
+    monkeypatch.setattr(alerts_module.state_store, "load", lambda key: None)
+    monkeypatch.setattr(
+        alerts_module.state_store,
+        "save",
+        lambda key, value: saved.__setitem__(key, value),
+    )
+    _watchlist_service(
+        [_status(close=100.0, exit_matched=False)], tmp_path, "wl.json"
+    ).evaluate_watchlist(_WATCH_ITEMS)
+    assert alerts_module.WATCHLIST_STATE_KEY in saved
+    assert alerts_module.STATE_KEY not in saved
+
+
+def test_watchlist_does_not_pollute_portfolio_state(tmp_path) -> None:
+    # A watchlist run writes only its own file, never the portfolio state file.
+    portfolio_path = tmp_path / "portfolio_state.json"
+    service = AlertService(
+        _config(),
+        _StubTechnical([_status(close=100.0, exit_matched=False)]),
+        state_path=portfolio_path,
+        watchlist_state_path=tmp_path / "wl.json",
+    )
+    service.evaluate_watchlist(_WATCH_ITEMS)
+    assert not portfolio_path.exists()
+    assert (tmp_path / "wl.json").exists()
+
+
+def test_last_changed_tracks_changed_symbols(tmp_path) -> None:
+    path = tmp_path / "state.json"
+    AlertService(
+        _config(),
+        _StubTechnical([_status(close=100.0, exit_matched=False)]),
+        state_path=path,
+    ).evaluate()
+    service = AlertService(
+        _config(),
+        _StubTechnical([_status(close=100.0, exit_matched=True)]),
+        state_path=path,
+    )
+    service.evaluate()
+    assert service.last_changed == [("AAPL", "us")]
 
 
 def test_turso_client_errors_never_crash_an_alert_run(tmp_path, monkeypatch) -> None:

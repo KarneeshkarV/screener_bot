@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 from datetime import datetime, time
+from html import escape
 from time import monotonic
 from zoneinfo import ZoneInfo
 
@@ -48,6 +49,7 @@ from .paper.reporting import (
 )
 from .scheduled_screener import ScheduledScreenerService, send_screener_report
 from .technical import TechnicalService
+from .watchlist_store import WatchlistStore
 
 
 HELP_TEXT = (
@@ -66,6 +68,9 @@ HELP_TEXT = (
     "/add SYMBOL AVG_PRICE [us|india] [sl=STOP] - add or update a holding\n"
     "/remove SYMBOL - remove a holding\n"
     "/setstop SYMBOL STOP - update a holding's stop-loss\n"
+    "/watch SYMBOL [us|india] - add a symbol to the watchlist\n"
+    "/unwatch SYMBOL - remove a symbol from the watchlist\n"
+    "/watchlist - list watched symbols with a one-line quote\n"
     "/alerts - check holdings for changes now\n"
     "/paper_status [name] - paper portfolio status\n"
     "/paper_portfolios - list all paper portfolios\n"
@@ -100,6 +105,11 @@ SIZE_USAGE = (
     "Usage: /size SYMBOL STOP [risk=1] [capital=1000000]\n"
     "Examples: /size AAPL 180 · /size NSE:TCS 3300 risk=0.5 capital=2000000"
 )
+WATCH_USAGE = (
+    "Usage: /watch SYMBOL [us|india]\n"
+    "Examples: /watch AAPL · /watch NSE:NMDC · /watch TCS india"
+)
+UNWATCH_USAGE = "Usage: /unwatch SYMBOL"
 
 # Trading-bar lookback per /chart period token.
 CHART_PERIODS = {"1m": 21, "3m": 63, "6m": 126, "1y": 252}
@@ -107,7 +117,22 @@ DEFAULT_CHART_PERIOD = "6m"
 DEFAULT_SIZE_RISK_PCT = 1.0
 DEFAULT_SIZE_CAPITAL = 1_000_000.0
 
+# Inline-button callback action prefixes. Callback data is
+# ``"<action>|<market>|<symbol>"`` (market before symbol, matching the holdings
+# keyboard), truncated to Telegram's 64-byte limit and parsed defensively.
+CALLBACK_CHART = "c"
 CALLBACK_DETAIL = "d"
+CALLBACK_WATCH = "w"
+CALLBACK_CONVICTION = "cv"
+_CALLBACK_ACTIONS = (
+    CALLBACK_CHART,
+    CALLBACK_DETAIL,
+    CALLBACK_WATCH,
+    CALLBACK_CONVICTION,
+)
+# Cap inline buttons so an alert / screener message never sprouts a huge grid.
+_ALERT_BUTTON_LIMIT = 6
+_SCREENER_BUTTON_LIMIT = 6
 
 BOT_COMMANDS = [
     BotCommand("start", "Start the bot"),
@@ -125,6 +150,9 @@ BOT_COMMANDS = [
     BotCommand("add", "Add or update a holding"),
     BotCommand("remove", "Remove a holding"),
     BotCommand("setstop", "Update a holding's stop-loss"),
+    BotCommand("watch", "Add a symbol to the watchlist"),
+    BotCommand("unwatch", "Remove a symbol from the watchlist"),
+    BotCommand("watchlist", "List watched symbols with a one-line quote"),
     BotCommand("alerts", "Check holdings for changes now"),
     BotCommand("paper_status", "Paper portfolio status"),
     BotCommand("paper_portfolios", "List all paper portfolios"),
@@ -218,6 +246,56 @@ def _holdings_keyboard(config: BotConfig) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(buttons)
 
 
+def _callback_data(action: str, market: str, symbol: str) -> str:
+    """Compact ``action|market|symbol`` callback data (≤64 bytes)."""
+    return f"{action}|{market}|{symbol}"[:64]
+
+
+def _alert_keyboard(
+    changed: list[tuple[str, str]],
+) -> InlineKeyboardMarkup | None:
+    """One [Chart] [Detail] row per changed symbol, capped for sanity."""
+    buttons: list[list[InlineKeyboardButton]] = []
+    for symbol, market in changed[:_ALERT_BUTTON_LIMIT]:
+        label = symbol.split(":")[-1]
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    f"📈 Chart {label}",
+                    callback_data=_callback_data(CALLBACK_CHART, market, symbol),
+                ),
+                InlineKeyboardButton(
+                    f"🔎 Detail {label}",
+                    callback_data=_callback_data(CALLBACK_DETAIL, market, symbol),
+                ),
+            ]
+        )
+        # TODO(batch-5): add a [Raise stop] button here once paper-trading
+        # integration lands, using the same callback dispatcher.
+    return InlineKeyboardMarkup(buttons) if buttons else None
+
+
+def _screener_keyboard(service: object) -> InlineKeyboardMarkup | None:
+    """[Watch] [Conviction] buttons for the first few newly-added symbols."""
+    added: list[tuple[str, str]] = list(getattr(service, "last_added", []) or [])
+    buttons: list[list[InlineKeyboardButton]] = []
+    for symbol, market in added[:_SCREENER_BUTTON_LIMIT]:
+        label = symbol.split(":")[-1]
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    f"👁 Watch {label}",
+                    callback_data=_callback_data(CALLBACK_WATCH, market, symbol),
+                ),
+                InlineKeyboardButton(
+                    f"🎯 Conviction {label}",
+                    callback_data=_callback_data(CALLBACK_CONVICTION, market, symbol),
+                ),
+            ]
+        )
+    return InlineKeyboardMarkup(buttons) if buttons else None
+
+
 # Notify the admin at most once per job per hour.
 _ADMIN_NOTIFY_SECONDS = 3600.0
 
@@ -269,10 +347,12 @@ def build_application(
     portfolio_repo: portfolio_store.PortfolioRepo | None = None,
     paper_engine: PaperTradingEngine | None = None,
     insights_service: InsightsService | None = None,
+    watchlist_store: WatchlistStore | None = None,
 ) -> Application:
     if not settings.telegram_bot_token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is required")
 
+    watchlist_store = watchlist_store or WatchlistStore()
     technical_service = technical_service or TechnicalService(config)
     ownership_service = ownership_service or OwnershipService()
     screener_service = screener_service or ScheduledScreenerService(config)
@@ -377,6 +457,7 @@ def build_application(
                     screener_service,
                     [update.effective_chat.id],
                     query=query,
+                    keyboard_factory=_screener_keyboard,
                 )
             except Exception:
                 logging.exception("scheduled screener manual run failed")
@@ -720,6 +801,106 @@ def build_application(
         _sync_stop_loss(config, symbol, stop_loss)
         await update.message.reply_text(f"Stop for {symbol} set to {stop_loss}.")
 
+    def _watchlist_items() -> list[PortfolioItem]:
+        """Watchlist entries as portfolio items for the alert engine (blocking)."""
+        entries = watchlist_store.list_entries()
+        return [
+            PortfolioItem(
+                symbol=entry["symbol"],
+                market=entry["market"],
+                ruleset=portfolio_store.DEFAULT_RULESET,
+            )
+            for entry in entries
+        ]
+
+    async def watch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not (await _guard(config, update) and update.message):
+            return
+        parsed = _parse_symbol_market(list(context.args or []))
+        if parsed is None:
+            await update.message.reply_text(WATCH_USAGE)
+            return
+        symbol, market = parsed
+        try:
+            added = await asyncio.to_thread(watchlist_store.add, symbol, market)
+        except Exception:
+            logging.exception("watchlist add failed for %s", symbol)
+            await update.message.reply_text("Watchlist update failed. See logs.")
+            return
+        if added:
+            await update.message.reply_text(f"👁 Watching {symbol} ({market}).")
+        else:
+            await update.message.reply_text(f"{symbol} is already on the watchlist.")
+
+    async def unwatch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not (await _guard(config, update) and update.message):
+            return
+        args = list(context.args or [])
+        if not args or not args[0].strip():
+            await update.message.reply_text(UNWATCH_USAGE)
+            return
+        symbol = args[0].strip().upper()
+        try:
+            removed = await asyncio.to_thread(watchlist_store.remove, symbol)
+        except Exception:
+            logging.exception("watchlist remove failed for %s", symbol)
+            await update.message.reply_text("Watchlist update failed. See logs.")
+            return
+        if removed:
+            await update.message.reply_text(f"Removed {symbol} from the watchlist.")
+        else:
+            await update.message.reply_text(f"{symbol} is not on the watchlist.")
+
+    def _build_watchlist_report() -> str:
+        entries = watchlist_store.list_entries()
+        if not entries:
+            return "Watchlist is empty. Add one with /watch SYMBOL."
+        lines = ["<b>👁 Watchlist</b>"]
+        for entry in entries:
+            symbol = entry["symbol"]
+            market = entry["market"]
+            label = escape(symbol.split(":")[-1])
+            flag = "🇮🇳" if market == "india" else "🇺🇸"
+            try:
+                status = technical_service.detail(symbol, market)
+            except Exception:  # a single bad symbol must not sink the list
+                logging.exception("watchlist quote failed for %s", symbol)
+                status = None
+            if status is None or status.close is None:
+                lines.append(f"{flag} <b>{label}</b> <i>no data</i>")
+                continue
+            currency = "₹" if (status.market or market) == "india" else "$"
+            daily = (
+                f" ({status.daily_change_pct:+.2f}%)"
+                if status.daily_change_pct is not None
+                else ""
+            )
+            lines.append(f"{flag} <b>{label}</b> {currency}{status.close:.2f}{daily}")
+        return "\n".join(lines)
+
+    async def watchlist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not (await _guard(config, update) and update.message):
+            return
+        await update.message.reply_text("Fetching watchlist...")
+        try:
+            report = await asyncio.to_thread(_build_watchlist_report)
+        except Exception:
+            logging.exception("watchlist report failed")
+            await update.message.reply_text("Watchlist check failed. See logs.")
+            return
+        for message in split_messages(report):
+            await update.message.reply_text(message, parse_mode=ParseMode.HTML)
+
+    def _alert_pass() -> tuple[
+        str | None, list[tuple[str, str]], str | None, list[tuple[str, str]]
+    ]:
+        """Run both alert diffs on a worker thread; returns reports + changes."""
+        portfolio_report = alert_service.evaluate()
+        portfolio_changed = list(alert_service.last_changed)
+        watch_report = alert_service.evaluate_watchlist(_watchlist_items())
+        watch_changed = list(alert_service.last_changed)
+        return portfolio_report, portfolio_changed, watch_report, watch_changed
+
     async def alerts_command(
         update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
@@ -732,16 +913,32 @@ def build_application(
         async with alert_lock:
             await update.message.reply_text("Checking for alerts...")
             try:
-                report = await asyncio.to_thread(alert_service.evaluate)
+                (
+                    report,
+                    changed,
+                    watch_report,
+                    watch_changed,
+                ) = await asyncio.to_thread(_alert_pass)
             except Exception:
                 logging.exception("manual alert check failed")
                 await update.message.reply_text("Alert check failed. See logs.")
                 return
-            if not report:
+            if not report and not watch_report:
                 await update.message.reply_text("No changes since last check.")
                 return
-            for message in split_messages(report):
-                await update.message.reply_text(message, parse_mode=ParseMode.HTML)
+            for text, keyboard in (
+                (report, _alert_keyboard(changed)),
+                (watch_report, _alert_keyboard(watch_changed)),
+            ):
+                if not text:
+                    continue
+                messages = split_messages(text)
+                for index, message in enumerate(messages):
+                    await update.message.reply_text(
+                        message,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=(keyboard if index == len(messages) - 1 else None),
+                    )
 
     async def _alert_check(context: ContextTypes.DEFAULT_TYPE) -> None:
         if alert_lock.locked():
@@ -749,42 +946,103 @@ def build_application(
             return
         async with alert_lock:
             try:
-                report = await asyncio.to_thread(alert_service.evaluate)
+                (
+                    report,
+                    changed,
+                    watch_report,
+                    watch_changed,
+                ) = await asyncio.to_thread(_alert_pass)
             except Exception as exc:
                 logging.exception("scheduled alert check failed")
                 await notifier.notify(context.bot, "portfolio-alerts", exc)
                 return
-            if not report:
-                return
-            for chat_id in alert_service.chat_ids():
-                for message in split_messages(report):
-                    try:
-                        await context.bot.send_message(
-                            chat_id=chat_id,
-                            text=message,
-                            parse_mode=ParseMode.HTML,
-                        )
-                    except Exception:
-                        logging.exception(
-                            "failed to send alert message to chat %s", chat_id
-                        )
+            for text, keyboard in (
+                (report, _alert_keyboard(changed)),
+                (watch_report, _alert_keyboard(watch_changed)),
+            ):
+                if not text:
+                    continue
+                for chat_id in alert_service.chat_ids():
+                    messages = split_messages(text)
+                    for index, message in enumerate(messages):
+                        try:
+                            await context.bot.send_message(
+                                chat_id=chat_id,
+                                text=message,
+                                parse_mode=ParseMode.HTML,
+                                reply_markup=(
+                                    keyboard if index == len(messages) - 1 else None
+                                ),
+                            )
+                        except Exception:
+                            logging.exception(
+                                "failed to send alert message to chat %s", chat_id
+                            )
 
-    async def detail_callback(
-        update: Update, context: ContextTypes.DEFAULT_TYPE
+    async def _send_chart_message(message, symbol: str, market: str | None) -> None:
+        png = await _build_chart(symbol, market)
+        if png is None:
+            await message.reply_text(f"No price data available for {symbol}.")
+            return
+        try:
+            await message.reply_photo(photo=png)
+        except Exception:
+            logging.exception("sending chart failed for %s", symbol)
+
+    async def _send_conviction_message(
+        message, symbol: str, market: str | None
     ) -> None:
+        try:
+            card = await asyncio.to_thread(
+                insights_service.conviction, symbol, market or _infer_market(symbol)
+            )
+        except Exception:
+            logging.exception("conviction card failed for %s", symbol)
+            await message.reply_text("Conviction check failed. See logs.")
+            return
+        for text in split_messages(format_conviction_card(card)):
+            await message.reply_text(text, parse_mode=ParseMode.HTML)
+
+    async def _watch_from_callback(message, symbol: str, market: str | None) -> None:
+        resolved = market or _infer_market(symbol)
+        try:
+            added = await asyncio.to_thread(watchlist_store.add, symbol, resolved)
+        except Exception:
+            logging.exception("watchlist add failed for %s", symbol)
+            await message.reply_text("Watchlist update failed. See logs.")
+            return
+        if added:
+            await message.reply_text(f"👁 Watching {symbol} ({resolved}).")
+        else:
+            await message.reply_text(f"{symbol} is already on the watchlist.")
+
+    async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
         if query is None:
             return
         if not _authorized(config, update):
             await query.answer("Unauthorized chat.", show_alert=True)
             return
+        # Answer promptly to stop the spinner before any slow work.
         await query.answer()
         parts = (query.data or "").split("|")
-        if len(parts) != 3 or parts[0] != CALLBACK_DETAIL:
+        if len(parts) != 3:
             return
-        _, market, symbol = parts
-        if query.message:
-            await _send_detail(query.message, symbol, market or None)
+        action, market, symbol = parts
+        if action not in _CALLBACK_ACTIONS or not symbol:
+            return
+        message = query.message
+        if message is None:
+            return
+        resolved_market = market or None
+        if action == CALLBACK_DETAIL:
+            await _send_detail(message, symbol, resolved_market)
+        elif action == CALLBACK_CHART:
+            await _send_chart_message(message, symbol, resolved_market)
+        elif action == CALLBACK_CONVICTION:
+            await _send_conviction_message(message, symbol, resolved_market)
+        elif action == CALLBACK_WATCH:
+            await _watch_from_callback(message, symbol, resolved_market)
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
@@ -801,6 +1059,9 @@ def build_application(
     app.add_handler(CommandHandler("add", add_holding))
     app.add_handler(CommandHandler("remove", remove_holding))
     app.add_handler(CommandHandler("setstop", set_stop))
+    app.add_handler(CommandHandler("watch", watch_cmd))
+    app.add_handler(CommandHandler("unwatch", unwatch_cmd))
+    app.add_handler(CommandHandler("watchlist", watchlist_cmd))
     app.add_handler(CommandHandler("alerts", alerts_command))
 
     # -- Paper Trading Command Handlers --
@@ -967,9 +1228,7 @@ def build_application(
     app.add_handler(CommandHandler("paper_disable", paper_disable_cmd))
     app.add_handler(CommandHandler("paper_reset", paper_reset_cmd))
 
-    app.add_handler(
-        CallbackQueryHandler(detail_callback, pattern=f"^{CALLBACK_DETAIL}\\|")
-    )
+    app.add_handler(CallbackQueryHandler(on_callback, pattern=r"^(?:cv|c|d|w)\|"))
     app.post_init = _post_init(
         config,
         screener_service,
@@ -1076,7 +1335,9 @@ async def _scheduled_screener_callback(
         logging.error("scheduled screener job missing service")
         return
     try:
-        await send_screener_report(context, service)
+        await send_screener_report(
+            context, service, keyboard_factory=_screener_keyboard
+        )
     except Exception as exc:
         logging.exception("scheduled screener job failed")
         if notifier is not None:

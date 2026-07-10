@@ -5,6 +5,7 @@ import csv
 import json
 import logging
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from html import escape
@@ -52,12 +53,16 @@ class ScheduledScreenerService:
         # Guards against overlapping runs (scheduled job firing while a
         # previous scheduled or manual run is still going).
         self.run_lock = asyncio.Lock()
+        # (symbol, market) pairs newly added on the most recent delta run, used
+        # to build inline [Watch]/[Conviction] buttons on the report.
+        self.last_added: list[tuple[str, str]] = []
 
     def chat_ids(self) -> list[int]:
         configured = self.config.scheduled_screener.chat_ids
         return configured or self.config.telegram.allowed_chat_ids
 
     async def run(self, query: str | None = None, full_list: bool = False) -> str:
+        self.last_added = []
         cfg = self.config.scheduled_screener
         commands = _matching_commands(cfg.commands, query)
         if not commands:
@@ -191,6 +196,10 @@ class ScheduledScreenerService:
                 lines.extend(_format_delta_rows(added, removed))
                 snapshots[result.config.label] = current
                 changed = True
+                # Record newly-added symbols (with the command's market, if
+                # known) so the report can carry inline action buttons.
+                market = result.config.market or ""
+                self.last_added.extend((symbol, market) for symbol in added)
             elif result.config.kind is not None:
                 # A failed in-process run must not touch the snapshot baseline.
                 lines.extend(_in_process_note(result))
@@ -578,6 +587,7 @@ async def send_screener_report(
     chat_ids: list[int] | None = None,
     query: str | None = None,
     full_list: bool = False,
+    keyboard_factory: Callable[[ScheduledScreenerService], object] | None = None,
 ) -> None:
     lock: asyncio.Lock | None = getattr(service, "run_lock", None)
     if lock is not None and lock.locked():
@@ -587,14 +597,18 @@ async def send_screener_report(
         lock = asyncio.Lock()
     async with lock:
         report = await service.run(query=query, full_list=full_list)
+        # Build any inline keyboard after the run so it reflects the delta.
+        markup = keyboard_factory(service) if keyboard_factory is not None else None
         targets = chat_ids or service.chat_ids()
         for chat_id in targets:
-            for message in split_messages(report):
+            messages = split_messages(report)
+            for index, message in enumerate(messages):
                 try:
                     await context.bot.send_message(
                         chat_id=chat_id,
                         text=message,
                         parse_mode=ParseMode.HTML,
+                        reply_markup=(markup if index == len(messages) - 1 else None),
                     )
                 except Exception:
                     logger.exception(
