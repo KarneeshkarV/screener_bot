@@ -237,6 +237,21 @@ def test_yaml_can_disable_paper_regime_gate(monkeypatch, tmp_path) -> None:
     assert config.paper.blocked_regimes == ["bear", "pullback"]
 
 
+def test_yaml_overrides_resilience_partially(monkeypatch, tmp_path) -> None:
+    _patch_turso(monkeypatch)
+    yaml_path = tmp_path / "bot.yaml"
+    yaml_path.write_text(
+        "resilience:\n  retry_attempts: 5\n  cooldown_seconds: 120\n",
+        encoding="utf-8",
+    )
+    config = load_config(yaml_path=yaml_path)
+    assert config.resilience.retry_attempts == 5
+    assert config.resilience.cooldown_seconds == 120.0
+    # Omitted keys keep their defaults.
+    assert config.resilience.failure_threshold == 5
+    assert config.resilience.retry_base_delay == 0.5
+
+
 def test_yaml_rulesets_merge_with_defaults(monkeypatch, tmp_path) -> None:
     _patch_turso(monkeypatch)
     yaml_path = tmp_path / "bot.yaml"
@@ -358,6 +373,8 @@ def test_checked_in_example_matches_defaults() -> None:
     assert alerts == config_module.DEFAULT_ALERTS
     paper = config_module.PaperConfig.model_validate(raw["paper"])
     assert paper == config_module.DEFAULT_PAPER
+    resilience = config_module.ResilienceConfig.model_validate(raw["resilience"])
+    assert resilience == config_module.DEFAULT_RESILIENCE
     rulesets = {
         name: config_module.Ruleset.model_validate(spec)
         for name, spec in raw["rulesets"].items()

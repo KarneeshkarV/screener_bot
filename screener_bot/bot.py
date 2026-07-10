@@ -51,6 +51,7 @@ from .paper.reporting import (
 )
 from .scheduled_screener import ScheduledScreenerService, send_screener_report
 from .technical import TechnicalService
+from .watchdog import JobWatchdog
 from .watchlist_store import WatchlistStore
 
 
@@ -81,7 +82,7 @@ HELP_TEXT = (
     "/paper_enable name - enable a paper portfolio\n"
     "/paper_disable name - disable a paper portfolio\n"
     "/paper_reset name - reset a paper portfolio\n"
-    "/status - show bot status\n"
+    "/status - show bot status and scheduled job health\n"
     "/help - show this help"
 )
 
@@ -144,7 +145,7 @@ _SCREENER_BUTTON_LIMIT = 6
 BOT_COMMANDS = [
     BotCommand("start", "Start the bot"),
     BotCommand("help", "Show available commands"),
-    BotCommand("status", "Show bot status"),
+    BotCommand("status", "Show bot status and scheduled job health"),
     BotCommand("run", "Run screener changes now"),
     BotCommand("run_all", "Run all screeners and show current lists"),
     BotCommand("check_portfolio", "Check every configured holding"),
@@ -366,6 +367,7 @@ def build_application(
     paper_engine: PaperTradingEngine | None = None,
     insights_service: InsightsService | None = None,
     watchlist_store: WatchlistStore | None = None,
+    paper_market_data: PaperMarketData | None = None,
 ) -> Application:
     if not settings.telegram_bot_token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is required")
@@ -379,7 +381,9 @@ def build_application(
     portfolio_repo = portfolio_repo or portfolio_store.PortfolioRepo()
     paper_engine = paper_engine or PaperTradingEngine()
     price_fetcher = getattr(technical_service, "price_fetcher", None)
-    paper_market_data = PaperMarketData(price_fetcher) if price_fetcher else None
+    paper_market_data = paper_market_data or (
+        PaperMarketData(price_fetcher) if price_fetcher else None
+    )
     paper_engine.configure_regime_gate(
         paper_market_data.regime if paper_market_data else None,
         enabled=config.paper.regime_gate,
@@ -389,6 +393,8 @@ def build_application(
     insights_service = insights_service or InsightsService(technical_service)
     app = Application.builder().token(settings.telegram_bot_token).build()
     notifier = _AdminNotifier(config)
+    # In-process job watchdog backing the /status job-health section.
+    watchdog = JobWatchdog(config.timezone)
     # Prevents a manual /alerts check and the scheduled job from overlapping.
     alert_lock = asyncio.Lock()
 
@@ -410,13 +416,20 @@ def build_application(
                 f"Scheduled screener: {_scheduled_status(config)}\n"
                 f"Scheduled portfolio check: daily at "
                 f"{PORTFOLIO_CHECK_TIME} {config.timezone}\n"
-                f"Alerts: {_alerts_status(config)}"
+                f"Alerts: {_alerts_status(config)}\n"
+                f"Jobs:\n{_job_status_report(watchdog)}"
             )
 
-    def _portfolio_report() -> str:
+    def _portfolio_report(include_regime: bool = False) -> str:
         technical = technical_service.check_portfolio()
         ownership = ownership_service.check_portfolio(config.portfolio)
-        return format_portfolio_report(technical, ownership)
+        report = format_portfolio_report(technical, ownership)
+        if include_regime:
+            markets = {item.market for item in config.portfolio}
+            banner = _regime_banner(paper_market_data, markets)
+            if banner:
+                report = f"{banner}\n{report}"
+        return report
 
     async def _run_portfolio_check(update: Update) -> None:
         if not update.message:
@@ -442,11 +455,13 @@ def build_application(
         context: ContextTypes.DEFAULT_TYPE,
     ) -> None:
         try:
-            report = await asyncio.to_thread(_portfolio_report)
+            report = await asyncio.to_thread(_portfolio_report, True)
         except Exception as exc:
+            watchdog.record("scheduled-portfolio-check", ok=False)
             logging.exception("scheduled portfolio check failed")
             await notifier.notify(context.bot, "scheduled-portfolio-check", exc)
             return
+        watchdog.record("scheduled-portfolio-check", ok=True)
         targets = config.scheduled_screener.chat_ids or config.telegram.allowed_chat_ids
         for chat_id in targets:
             messages = split_messages(report)
@@ -997,9 +1012,11 @@ def build_application(
                     open_positions,
                 ) = await asyncio.to_thread(_alert_pass)
             except Exception as exc:
+                watchdog.record("portfolio-alerts", ok=False)
                 logging.exception("scheduled alert check failed")
                 await notifier.notify(context.bot, "portfolio-alerts", exc)
                 return
+            watchdog.record("portfolio-alerts", ok=True)
             for text, keyboard in (
                 (report, _alert_keyboard(changed, open_positions)),
                 (watch_report, _alert_keyboard(watch_changed, open_positions)),
@@ -1378,6 +1395,7 @@ def build_application(
         _alert_check,
         notifier,
         paper_engine,
+        watchdog,
     )
     return app
 
@@ -1393,14 +1411,15 @@ def _post_init(
     alert_callback,
     notifier: _AdminNotifier | None = None,
     paper_engine: PaperTradingEngine | None = None,
+    watchdog: JobWatchdog | None = None,
 ):
     async def post_init(app: Application) -> None:
         await _register_commands(app)
-        _schedule_screener_jobs(app, config, screener_service, notifier)
-        _schedule_portfolio_jobs(app, config, portfolio_callback)
-        _schedule_alert_jobs(app, config, alert_callback)
+        _schedule_screener_jobs(app, config, screener_service, notifier, watchdog)
+        _schedule_portfolio_jobs(app, config, portfolio_callback, watchdog)
+        _schedule_alert_jobs(app, config, alert_callback, watchdog)
         if paper_engine is not None:
-            _schedule_paper_trading_jobs(app, config, paper_engine, notifier)
+            _schedule_paper_trading_jobs(app, config, paper_engine, notifier, watchdog)
 
     return post_init
 
@@ -1408,7 +1427,12 @@ def _post_init(
 PORTFOLIO_CHECK_TIME = "06:00"
 
 
-def _schedule_portfolio_jobs(app: Application, config: BotConfig, callback) -> None:
+def _schedule_portfolio_jobs(
+    app: Application,
+    config: BotConfig,
+    callback,
+    watchdog: JobWatchdog | None = None,
+) -> None:
     if app.job_queue is None:
         logging.warning(
             "scheduled portfolio check disabled: application has no job queue"
@@ -1423,9 +1447,16 @@ def _schedule_portfolio_jobs(app: Application, config: BotConfig, callback) -> N
         time=run_time,
         name="scheduled-portfolio-check",
     )
+    if watchdog is not None:
+        watchdog.register_cron("scheduled-portfolio-check", [PORTFOLIO_CHECK_TIME])
 
 
-def _schedule_alert_jobs(app: Application, config: BotConfig, callback) -> None:
+def _schedule_alert_jobs(
+    app: Application,
+    config: BotConfig,
+    callback,
+    watchdog: JobWatchdog | None = None,
+) -> None:
     if not config.alerts.enabled:
         return
     if app.job_queue is None:
@@ -1438,6 +1469,8 @@ def _schedule_alert_jobs(app: Application, config: BotConfig, callback) -> None:
         first=60,
         name="portfolio-alerts",
     )
+    if watchdog is not None:
+        watchdog.register_interval("portfolio-alerts", interval)
 
 
 def _schedule_screener_jobs(
@@ -1445,6 +1478,7 @@ def _schedule_screener_jobs(
     config: BotConfig,
     screener_service: ScheduledScreenerService,
     notifier: _AdminNotifier | None = None,
+    watchdog: JobWatchdog | None = None,
 ) -> None:
     scheduled = config.scheduled_screener
     if not scheduled.enabled or not scheduled.times:
@@ -1454,7 +1488,7 @@ def _schedule_screener_jobs(
         return
 
     async def callback(context: ContextTypes.DEFAULT_TYPE) -> None:
-        await _scheduled_screener_callback(context, notifier)
+        await _scheduled_screener_callback(context, notifier, watchdog)
 
     tz = ZoneInfo(config.timezone)
     for item in scheduled.times:
@@ -1466,24 +1500,33 @@ def _schedule_screener_jobs(
             data=screener_service,
             name=f"scheduled-screener-{item}",
         )
+        if watchdog is not None:
+            watchdog.register_cron(f"scheduled-screener-{item}", [item])
 
 
 async def _scheduled_screener_callback(
     context: ContextTypes.DEFAULT_TYPE,
     notifier: _AdminNotifier | None = None,
+    watchdog: JobWatchdog | None = None,
 ) -> None:
     service = context.job.data
     if not isinstance(service, ScheduledScreenerService):
         logging.error("scheduled screener job missing service")
         return
+    job_name = getattr(context.job, "name", None) or "scheduled-screener"
     try:
         await send_screener_report(
             context, service, keyboard_factory=_screener_keyboard
         )
     except Exception as exc:
+        if watchdog is not None:
+            watchdog.record(job_name, ok=False)
         logging.exception("scheduled screener job failed")
         if notifier is not None:
             await notifier.notify(context.bot, "scheduled-screener", exc)
+        return
+    if watchdog is not None:
+        watchdog.record(job_name, ok=True)
 
 
 def _scheduled_status(config: BotConfig) -> str:
@@ -1500,6 +1543,54 @@ def _alerts_status(config: BotConfig) -> str:
     if not alerts.enabled:
         return "disabled"
     return f"enabled, every {alerts.interval_minutes}m"
+
+
+def _job_status_report(watchdog: JobWatchdog) -> str:
+    """Per-job freshness lines for /status."""
+    statuses = watchdog.statuses()
+    if not statuses:
+        return "no scheduled jobs registered"
+    lines = []
+    for job in statuses:
+        if job.last_run is None:
+            icon, detail = "•", "never ran"
+        elif job.last_ok:
+            icon = "✅"
+            detail = f"last run {job.last_run.strftime('%Y-%m-%d %H:%M')}, ok"
+        else:
+            icon = "❌"
+            detail = f"last run {job.last_run.strftime('%Y-%m-%d %H:%M')}, failed"
+        overdue = " ⚠️ overdue" if job.overdue else ""
+        lines.append(f"{icon} {job.name} ({job.schedule}): {detail}{overdue}")
+    return "\n".join(lines)
+
+
+# Benchmark display names for the daily-report regime banner, keyed by market.
+_REGIME_BANNER_LABELS = (("india", "NIFTY"), ("us", "S&P 500"))
+
+
+def _regime_banner(market_data, markets: set[str]) -> str | None:
+    """One-line market regime banner, e.g. ``🌊 NIFTY: Bull | S&P 500: Pullback``.
+
+    Returns None when no regime data is available so the daily report is sent
+    unchanged — a banner failure must never block or delay the report.
+    """
+    if market_data is None:
+        return None
+    parts: list[str] = []
+    for market, label in _REGIME_BANNER_LABELS:
+        if market not in markets:
+            continue
+        try:
+            summary = market_data.regime_summary(market)
+        except Exception:
+            logging.exception("regime banner failed for %s", market)
+            summary = None
+        if summary:
+            parts.append(f"{label}: {summary}")
+    if not parts:
+        return None
+    return escape("🌊 " + " | ".join(parts))
 
 
 # ---------------------------------------------------------------------------
@@ -1527,6 +1618,7 @@ def _schedule_paper_trading_jobs(
     config: BotConfig,
     paper_engine: PaperTradingEngine,
     notifier: _AdminNotifier | None = None,
+    watchdog: JobWatchdog | None = None,
 ) -> None:
     """Register all paper trading scheduled jobs."""
     if not config.paper_trading.portfolios:
@@ -1544,6 +1636,10 @@ def _schedule_paper_trading_jobs(
         pf.market for pf in config.paper_trading.portfolios.values() if pf.enabled
     }
 
+    def _record(job_name: str, ok: bool) -> None:
+        if watchdog is not None:
+            watchdog.record(job_name, ok=ok)
+
     async def _evening_callback(
         context: ContextTypes.DEFAULT_TYPE, market: str = "india"
     ) -> None:
@@ -1552,6 +1648,7 @@ def _schedule_paper_trading_jobs(
             market_reports = await asyncio.to_thread(
                 paper_engine.run_evening_signals, None, market
             )
+            _record(f"paper-evening-{market}", ok=True)
             if market_reports:
                 pending_count = sum(r.pending_orders for r in market_reports)
                 notes = [note for report in market_reports for note in report.notes]
@@ -1572,6 +1669,7 @@ def _schedule_paper_trading_jobs(
                                 "failed to send paper evening summary to %s", chat_id
                             )
         except Exception as exc:
+            _record(f"paper-evening-{market}", ok=False)
             logging.exception("paper evening signals failed for %s", market)
             if notifier:
                 await notifier.notify(context.bot, f"paper-evening-{market}", exc)
@@ -1583,6 +1681,7 @@ def _schedule_paper_trading_jobs(
             market_reports = await asyncio.to_thread(
                 paper_engine.run_morning_fills, None, market
             )
+            _record(f"paper-morning-{market}", ok=True)
             if market_reports and any(r.actions for r in market_reports):
                 report_text = format_daily_report(market_reports)
                 for chat_id in targets:
@@ -1598,6 +1697,7 @@ def _schedule_paper_trading_jobs(
                                 "failed to send paper morning report to %s", chat_id
                             )
         except Exception as exc:
+            _record(f"paper-morning-{market}", ok=False)
             logging.exception("paper morning fills failed for %s", market)
             if notifier:
                 await notifier.notify(context.bot, f"paper-morning-{market}", exc)
@@ -1607,6 +1707,7 @@ def _schedule_paper_trading_jobs(
     ) -> None:
         try:
             statuses = await asyncio.to_thread(paper_engine.get_all_portfolios_status)
+            _record("paper-daily-summary", ok=True)
             if not statuses:
                 return
             report = format_portfolios_list(statuses)
@@ -1623,6 +1724,7 @@ def _schedule_paper_trading_jobs(
                             "failed to send paper daily summary to %s", chat_id
                         )
         except Exception as exc:
+            _record("paper-daily-summary", ok=False)
             logging.exception("paper daily summary failed")
             if notifier:
                 await notifier.notify(context.bot, "paper-daily-summary", exc)
@@ -1634,6 +1736,7 @@ def _schedule_paper_trading_jobs(
             from datetime import timedelta
 
             statuses = await asyncio.to_thread(paper_engine.get_all_portfolios_status)
+            _record("paper-weekly-summary", ok=True)
             if not statuses:
                 return
             # Gather trades from the past week
@@ -1677,6 +1780,7 @@ def _schedule_paper_trading_jobs(
                             "failed to send paper weekly equity curve to %s", chat_id
                         )
         except Exception as exc:
+            _record("paper-weekly-summary", ok=False)
             logging.exception("paper weekly summary failed")
             if notifier:
                 await notifier.notify(context.bot, "paper-weekly-summary", exc)
@@ -1726,6 +1830,24 @@ def _schedule_paper_trading_jobs(
         days=(_PAPER_WEEKLY_SUMMARY_DAY,),
         name="paper-weekly-summary",
     )
+
+    if watchdog is not None:
+        if "india" in markets:
+            watchdog.register_cron("paper-evening-india", [_INDIA_EVENING_TIME])
+            watchdog.register_cron("paper-morning-india", [_INDIA_MORNING_TIME])
+        if "us" in markets:
+            watchdog.register_cron(
+                "paper-evening-us", [_US_EVENING_TIME], timezone=str(_US_MARKET_TZ)
+            )
+            watchdog.register_cron(
+                "paper-morning-us", [_US_MORNING_TIME], timezone=str(_US_MARKET_TZ)
+            )
+        watchdog.register_cron("paper-daily-summary", [_PAPER_DAILY_SUMMARY_TIME])
+        watchdog.register_cron(
+            "paper-weekly-summary",
+            [_PAPER_WEEKLY_SUMMARY_TIME],
+            days=(_PAPER_WEEKLY_SUMMARY_DAY,),
+        )
 
     logging.info(
         "paper trading: scheduled %d jobs for markets %s",

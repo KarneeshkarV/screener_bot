@@ -207,6 +207,21 @@ class PaperTradingConfig(BaseModel):
     portfolios: dict[str, PaperPortfolioConfig] = Field(default_factory=dict)
 
 
+class ResilienceConfig(BaseModel):
+    """Retry + circuit-breaker knobs for the yfinance price fetch path.
+
+    Transient failures retry with exponential backoff; once ``failure_threshold``
+    consecutive failures trip the breaker, fetches fail fast (returning a data
+    gap, never a signal) until ``cooldown_seconds`` elapses.
+    """
+
+    retry_attempts: int = Field(default=3, ge=1)
+    retry_base_delay: float = Field(default=0.5, ge=0.0)
+    retry_max_delay: float = Field(default=8.0, ge=0.0)
+    failure_threshold: int = Field(default=5, ge=1)
+    cooldown_seconds: float = Field(default=60.0, ge=0.0)
+
+
 class PaperConfig(BaseModel):
     """Runtime controls for paper-trading entry decisions."""
 
@@ -237,6 +252,7 @@ class BotConfig(BaseModel):
     alerts: AlertsConfig = Field(default_factory=AlertsConfig)
     paper: PaperConfig = Field(default_factory=PaperConfig)
     paper_trading: PaperTradingConfig = Field(default_factory=PaperTradingConfig)
+    resilience: ResilienceConfig = Field(default_factory=ResilienceConfig)
 
     @field_validator("portfolio")
     @classmethod
@@ -334,6 +350,8 @@ DEFAULT_ALERTS = AlertsConfig(
 )
 
 DEFAULT_PAPER = PaperConfig()
+
+DEFAULT_RESILIENCE = ResilienceConfig()
 
 DEFAULT_RULESETS: dict[str, Ruleset] = {
     "swing_momentum": Ruleset(
@@ -454,6 +472,7 @@ def load_config(
         alerts=_merge_model(DEFAULT_ALERTS, overrides.get("alerts")),
         paper=_merge_model(DEFAULT_PAPER, overrides.get("paper")),
         paper_trading=paper_trading,
+        resilience=_merge_model(DEFAULT_RESILIENCE, overrides.get("resilience")),
     )
 
 

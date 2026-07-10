@@ -19,6 +19,8 @@ from screener_bot.bot import (
     _authorized,
     _guard,
     _holdings_keyboard,
+    _job_status_report,
+    _regime_banner,
     _register_commands,
     _schedule_alert_jobs,
     _schedule_portfolio_jobs,
@@ -30,6 +32,7 @@ from screener_bot.bot import (
 from screener_bot.config import BotConfig, EnvSettings, PortfolioItem
 from screener_bot.scheduled_screener import ScheduledScreenerService
 from screener_bot.technical import DetailStatus, RuleStatus, TechnicalStatus
+from screener_bot.watchdog import JobWatchdog
 
 
 # --- config / stub services ------------------------------------------------
@@ -231,6 +234,20 @@ class StubInsights:
         return symbol, self.event
 
 
+class StubMarketData:
+    def __init__(self, summaries=None, raises=False):
+        self.summaries = summaries or {}
+        self.raises = raises
+
+    def regime(self, market):
+        return None
+
+    def regime_summary(self, market):
+        if self.raises:
+            raise RuntimeError("boom")
+        return self.summaries.get(market)
+
+
 def _build(
     *,
     config=None,
@@ -241,6 +258,7 @@ def _build(
     insights=None,
     watchlist=None,
     paper=None,
+    market_data=None,
 ):
     return build_application(
         _settings(),
@@ -252,6 +270,7 @@ def _build(
         paper_engine=paper or StubPaper(),
         insights_service=insights or StubInsights(),
         watchlist_store=watchlist or StubWatchlist(),
+        paper_market_data=market_data,
     )
 
 
@@ -1646,3 +1665,203 @@ def test_callback_empty_symbol_ignored() -> None:
     run(callback_handler(app)(update, make_context()))
     update.callback_query.answer.assert_awaited()
     update.callback_query.message.reply_text.assert_not_awaited()
+
+
+# --- job watchdog + /status job health ---------------------------------------
+
+
+def _fake_clock(start):
+    state = {"now": start}
+
+    def now():
+        return state["now"]
+
+    return state, now
+
+
+def test_job_status_report_states() -> None:
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo("Asia/Kolkata")
+    state, now = _fake_clock(datetime(2026, 7, 10, 12, 0, tzinfo=tz))
+    watchdog = JobWatchdog("Asia/Kolkata", now=now)
+
+    assert _job_status_report(watchdog) == "no scheduled jobs registered"
+
+    watchdog.register_interval("alerts", 3600)
+    watchdog.register_cron("portfolio", ["06:00"])
+    report = _job_status_report(watchdog)
+    assert "• alerts (every 60m): never ran" in report
+    assert "• portfolio (daily at 06:00): never ran" in report
+
+    watchdog.record("alerts", ok=True)
+    watchdog.record("portfolio", ok=False)
+    report = _job_status_report(watchdog)
+    assert "✅ alerts (every 60m): last run 2026-07-10 12:00, ok" in report
+    assert "❌ portfolio (daily at 06:00): last run 2026-07-10 12:00, failed" in report
+    assert "overdue" not in report
+
+    state["now"] += timedelta(hours=2)  # > 1.5x the 60m alert interval
+    report = _job_status_report(watchdog)
+    assert "✅ alerts (every 60m): last run 2026-07-10 12:00, ok ⚠️ overdue" in report
+
+
+def test_status_handler_shows_job_health(monkeypatch) -> None:
+    app = _build(technical=StubTechnical(statuses=[_holding_status()]))
+    fake_jq = FakeJobQueue()
+    app._job_queue = fake_jq
+    monkeypatch.setattr(botmod, "_register_commands", AsyncMock())
+    run(app.post_init(app))
+
+    # Before any run: jobs are registered but have never run.
+    update = make_update()
+    run(handler(app, "status")(update, make_context()))
+    text = texts(update.message)[0]
+    assert "Jobs:" in text
+    assert "• scheduled-portfolio-check (daily at 06:00): never ran" in text
+    assert "• portfolio-alerts (every 60m): never ran" in text
+
+    # After a successful portfolio run the job shows up as ok.
+    portfolio_job = next(
+        j for j in fake_jq.daily if j.name == "scheduled-portfolio-check"
+    )
+    pctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+    run(portfolio_job.callback(pctx))
+    update = make_update()
+    run(handler(app, "status")(update, make_context()))
+    text = texts(update.message)[0]
+    assert "✅ scheduled-portfolio-check (daily at 06:00): last run" in text
+
+
+def test_status_handler_shows_failed_job(monkeypatch) -> None:
+    app = _build(alert=StubAlert(raises=True))
+    fake_jq = FakeJobQueue()
+    app._job_queue = fake_jq
+    monkeypatch.setattr(botmod, "_register_commands", AsyncMock())
+    run(app.post_init(app))
+    alert_job = fake_jq.repeating[0]
+    actx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+    run(alert_job.callback(actx))
+
+    update = make_update()
+    run(handler(app, "status")(update, make_context()))
+    text = texts(update.message)[0]
+    assert "❌ portfolio-alerts (every 60m): last run" in text
+    assert "failed" in text
+
+
+def test_status_without_scheduling_reports_no_jobs() -> None:
+    app = _build()
+    update = make_update()
+    run(handler(app, "status")(update, make_context()))
+    text = texts(update.message)[0]
+    assert "Jobs:\nno scheduled jobs registered" in text
+
+
+def test_scheduled_screener_records_watchdog_outcome(monkeypatch, tmp_path) -> None:
+    config = _config(
+        scheduled_screener={
+            "enabled": True,
+            "times": ["16:00"],
+            "commands": [
+                {
+                    "label": "India EMA",
+                    "command": [
+                        sys.executable,
+                        "-c",
+                        "print('name,close,change,setup_score');print('AAA,1,1,1')",
+                    ],
+                }
+            ],
+        },
+    )
+    real_screener = ScheduledScreenerService(config, tmp_path / "snap.json")
+    app = _build(config=config, screener=real_screener)
+    fake_jq = FakeJobQueue()
+    app._job_queue = fake_jq
+    monkeypatch.setattr(botmod, "_register_commands", AsyncMock())
+    run(app.post_init(app))
+
+    screener_job = next(
+        j for j in fake_jq.daily if j.name == "scheduled-screener-16:00"
+    )
+    sctx = SimpleNamespace(
+        bot=SimpleNamespace(send_message=AsyncMock()),
+        job=SimpleNamespace(data=screener_job.data, name="scheduled-screener-16:00"),
+    )
+    run(screener_job.callback(sctx))
+
+    update = make_update()
+    run(handler(app, "status")(update, make_context()))
+    text = texts(update.message)[0]
+    assert "✅ scheduled-screener-16:00 (daily at 16:00): last run" in text
+
+
+# --- regime banner on the daily portfolio report ------------------------------
+
+
+def test_regime_banner_formats_markets() -> None:
+    market_data = StubMarketData({"india": "Bull (high vol)", "us": "Pullback"})
+    banner = _regime_banner(market_data, {"india", "us"})
+    assert banner == "🌊 NIFTY: Bull (high vol) | S&amp;P 500: Pullback"
+
+
+def test_regime_banner_filters_to_requested_markets() -> None:
+    market_data = StubMarketData({"india": "Bull", "us": "Bear"})
+    assert _regime_banner(market_data, {"india"}) == "🌊 NIFTY: Bull"
+
+
+def test_regime_banner_absent_without_data() -> None:
+    assert _regime_banner(None, {"india", "us"}) is None
+    assert _regime_banner(StubMarketData(), {"india", "us"}) is None
+    assert _regime_banner(StubMarketData(raises=True), {"india", "us"}) is None
+
+
+def test_scheduled_report_starts_with_regime_banner(monkeypatch) -> None:
+    app = _build(
+        technical=StubTechnical(statuses=[_holding_status()]),
+        market_data=StubMarketData({"india": "Bull", "us": "Pullback"}),
+    )
+    fake_jq = FakeJobQueue()
+    app._job_queue = fake_jq
+    monkeypatch.setattr(botmod, "_register_commands", AsyncMock())
+    run(app.post_init(app))
+    portfolio_job = next(
+        j for j in fake_jq.daily if j.name == "scheduled-portfolio-check"
+    )
+    pctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+    run(portfolio_job.callback(pctx))
+    text = pctx.bot.send_message.await_args_list[0].kwargs["text"]
+    assert text.startswith("🌊 NIFTY: Bull | S&amp;P 500: Pullback\n")
+    assert "Portfolio Check" in text
+
+
+def test_scheduled_report_sends_without_banner_when_unavailable(monkeypatch) -> None:
+    app = _build(
+        technical=StubTechnical(statuses=[_holding_status()]),
+        market_data=StubMarketData(raises=True),
+    )
+    fake_jq = FakeJobQueue()
+    app._job_queue = fake_jq
+    monkeypatch.setattr(botmod, "_register_commands", AsyncMock())
+    run(app.post_init(app))
+    portfolio_job = next(
+        j for j in fake_jq.daily if j.name == "scheduled-portfolio-check"
+    )
+    pctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+    run(portfolio_job.callback(pctx))
+    text = pctx.bot.send_message.await_args_list[0].kwargs["text"]
+    assert not text.startswith("🌊")
+    assert "Portfolio Check" in text
+
+
+def test_manual_check_portfolio_has_no_banner() -> None:
+    app = _build(
+        technical=StubTechnical(statuses=[_holding_status()]),
+        market_data=StubMarketData({"india": "Bull", "us": "Pullback"}),
+    )
+    update = make_update()
+    run(handler(app, "check_portfolio")(update, make_context()))
+    report = texts(update.message)[1]
+    assert not report.startswith("🌊")

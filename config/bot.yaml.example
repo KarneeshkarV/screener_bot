@@ -82,6 +82,17 @@ paper:
   regime_gate: true
   blocked_regimes: [bear]
 
+# Retry + circuit-breaker knobs for the yfinance price fetch path. Transient
+# failures retry with exponential backoff; after `failure_threshold`
+# consecutive failed fetches the breaker trips and fetches fail fast (a data
+# gap, never a signal) until `cooldown_seconds` elapses.
+resilience:
+  retry_attempts: 3
+  retry_base_delay: 0.5        # seconds; doubles per attempt
+  retry_max_delay: 8.0         # backoff ceiling in seconds
+  failure_threshold: 5         # consecutive failures before the breaker opens
+  cooldown_seconds: 60.0       # how long the breaker stays open
+
 # Named entry/exit rule groups referenced by portfolio items.
 rulesets:
   swing_momentum:
