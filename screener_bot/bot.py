@@ -805,7 +805,9 @@ def build_application(
             return
         if not _symbol_is_valid(detail):
             reason = detail.error or "No price data available"
-            await update.message.reply_text(f"{symbol} could not be validated: {reason}")
+            await update.message.reply_text(
+                f"{symbol} could not be validated: {reason}"
+            )
             return
         try:
             saved = await asyncio.to_thread(
