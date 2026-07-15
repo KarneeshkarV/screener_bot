@@ -37,6 +37,15 @@ class ScanResult:
     as_of: date = field(default_factory=date.today)
 
 
+@dataclass(frozen=True)
+class SessionPriceBar:
+    at: date
+    open: float
+    high: float
+    low: float
+    close: float
+
+
 class SignalService:
     """Evaluates strategy signals using the screener package.
 
@@ -322,6 +331,48 @@ class SignalService:
     # ------------------------------------------------------------------
     # Price fetching
     # ------------------------------------------------------------------
+
+    def fetch_session_bar(self, ticker: str, market: str) -> SessionPriceBar | None:
+        """Latest complete daily OHLC bar through the fresh-price path."""
+        from screener.backtester.data import tv_to_yf
+
+        end = date.today() + timedelta(days=1)
+        start = end - timedelta(days=10)
+        yf_ticker = tv_to_yf(ticker, market)
+        try:
+            bars = self._fresh_fetcher.fetch([yf_ticker], start, end).get(yf_ticker)
+        except Exception:
+            logger.exception("price fetch failed for %s session bar", ticker)
+            return None
+        if bars is None or bars.empty or "close" not in bars:
+            return None
+        bars = bars.sort_index()
+        row = bars.iloc[-1]
+        close = row.get("close")
+        if close is None or pd.isna(close):
+            return None
+        open_price = row.get("open")
+        if open_price is None or pd.isna(open_price):
+            open_price = close
+        high = row.get("high")
+        low = row.get("low")
+        high = (
+            max(float(open_price), float(close))
+            if high is None or pd.isna(high)
+            else float(high)
+        )
+        low = (
+            min(float(open_price), float(close))
+            if low is None or pd.isna(low)
+            else float(low)
+        )
+        return SessionPriceBar(
+            at=bars.index[-1].date(),
+            open=float(open_price),
+            high=high,
+            low=low,
+            close=float(close),
+        )
 
     def fetch_open_prices(
         self,

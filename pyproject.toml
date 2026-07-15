@@ -5,6 +5,7 @@ description = "Telegram bot for on-demand screener portfolio checks"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "execution-trade",
     "libsql-client>=0.3",
     "mplfinance>=0.12.10b0",
     "pandas>=2.0",
@@ -34,6 +35,7 @@ dev = [
 ]
 
 [tool.uv.sources]
+execution-trade = { git = "https://github.com/KarneeshkarV/execution-trade.git", rev = "6ec6351bc0fe771ebd52ee62e2afa79ff1c5a67b" }
 screener = { git = "https://github.com/KarneeshkarV/screener.git" }
 
 [tool.pytest.ini_options]
@@ -44,6 +46,8 @@ source = ["screener_bot"]
 
 [tool.coverage.report]
 show_missing = true
+# Current suite coverage is 81%; keep a floor that fails on regressions.
+fail_under = 80
 exclude_lines = [
     "pragma: no cover",
     "if __name__ == .__main__.:",

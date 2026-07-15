@@ -80,6 +80,9 @@ alerts:
 # Paper-trading entry gate. Exits and stops always run. Missing benchmark data
 # fails open and allows entries.
 paper:
+  # Keep `legacy` as an instant rollback path until execution_trade has been
+  # compared over several complete evening/morning cycles.
+  engine: legacy  # legacy | execution_trade
   regime_gate: true
   blocked_regimes: [bear]
 

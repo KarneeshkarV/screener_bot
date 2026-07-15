@@ -237,6 +237,17 @@ def test_yaml_can_disable_paper_regime_gate(monkeypatch, tmp_path) -> None:
     assert config.paper.blocked_regimes == ["bear", "pullback"]
 
 
+def test_yaml_can_select_execution_trade_paper_engine(monkeypatch, tmp_path) -> None:
+    _patch_turso(monkeypatch)
+    yaml_path = tmp_path / "bot.yaml"
+    yaml_path.write_text(
+        "paper:\n  engine: execution_trade\n",
+        encoding="utf-8",
+    )
+    config = load_config(yaml_path=yaml_path)
+    assert config.paper.engine == "execution_trade"
+
+
 def test_yaml_overrides_resilience_partially(monkeypatch, tmp_path) -> None:
     _patch_turso(monkeypatch)
     yaml_path = tmp_path / "bot.yaml"

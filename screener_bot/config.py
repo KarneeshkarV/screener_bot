@@ -225,6 +225,7 @@ class ResilienceConfig(BaseModel):
 class PaperConfig(BaseModel):
     """Runtime controls for paper-trading entry decisions."""
 
+    engine: Literal["legacy", "execution_trade"] = "legacy"
     regime_gate: bool = True
     blocked_regimes: list[str] = Field(default_factory=lambda: ["bear"])
 
