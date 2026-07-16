@@ -35,7 +35,7 @@ dev = [
 ]
 
 [tool.uv.sources]
-execution-trade = { git = "https://github.com/KarneeshkarV/execution-trade.git", rev = "6ec6351bc0fe771ebd52ee62e2afa79ff1c5a67b" }
+execution-trade = { git = "https://github.com/KarneeshkarV/execution-trade.git", rev = "c65ee3fb9b545643b89f4fc4cd524dbc7d04a5dc" }
 screener = { git = "https://github.com/KarneeshkarV/screener.git" }
 
 [tool.pytest.ini_options]

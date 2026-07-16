@@ -345,8 +345,7 @@ class ExecutionTradePaperEngine:
             prices = self._signals.fetch_close_prices(
                 [position.symbol for position in positions], spec.portfolio.market
             )
-            for symbol, price in prices.items():
-                broker.set_price(symbol, price)
+            broker.set_prices(prices)
             positions = broker.positions()
         book = PaperBook(store, spec.account)
         details: list[dict] = []
