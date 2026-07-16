@@ -62,6 +62,10 @@ paper:
   engine: execution_trade
 ```
 
+Flip `paper.engine` only while the bot is stopped, not during a live deploy
+overlap: the migration snapshot must not race the legacy engine's scheduled
+jobs still writing the source tables.
+
 On the first startup with that flag, the bot copies each configured legacy
 portfolio, open position, pending order, enabled state, cash balance, and
 closed-trade history into execution-trade's account-scoped tables. The marker

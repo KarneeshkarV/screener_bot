@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import uuid
 from collections.abc import Callable
 from datetime import date
 from pathlib import Path
@@ -267,7 +268,22 @@ class ExecutionTradePaperEngine:
             matching = [order for order in orders if order.symbol == symbol]
             if not matching:
                 continue
-            order = matching[-1]
+            # The report only names a symbol, so the newest COMPLETE order for
+            # it is the one this run filled; list order breaks ties and stands
+            # in only when the broker recorded no timestamps.
+            timed = [
+                (index, order)
+                for index, order in enumerate(matching)
+                if (order.updated_at or order.placed_at) is not None
+            ]
+            order = (
+                max(
+                    timed,
+                    key=lambda pair: (pair[1].updated_at or pair[1].placed_at, pair[0]),
+                )[1]
+                if timed
+                else matching[-1]
+            )
             trade = next(
                 (
                     item
@@ -515,8 +531,11 @@ class ExecutionTradePaperEngine:
                     >= spec.portfolio.slots
                 ):
                     continue
+                # Dedup is enforced by the held/pending checks above, so this
+                # key only needs to be unique: a nonce keeps a repeated same-bar
+                # manual buy from reusing a consumed key against an old order.
                 key = hashlib.sha1(
-                    f"manual:{spec.account}:{bar.at}:{ticker}".encode()
+                    f"manual:{spec.account}:{bar.at}:{ticker}:{uuid.uuid4()}".encode()
                 ).hexdigest()[:8]
                 book.insert_pending(
                     ticker,

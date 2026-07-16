@@ -333,7 +333,12 @@ class SignalService:
     # ------------------------------------------------------------------
 
     def fetch_session_bar(self, ticker: str, market: str) -> SessionPriceBar | None:
-        """Latest complete daily OHLC bar through the fresh-price path."""
+        """Latest complete daily OHLC bar through the fresh-price path.
+
+        During market hours the latest bar may still be in-progress, so its
+        OHLC is not yet final; callers scheduling decisions off it should run
+        after that market's session close.
+        """
         from screener.backtester.data import tv_to_yf
 
         end = date.today() + timedelta(days=1)
