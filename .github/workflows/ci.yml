@@ -22,11 +22,22 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Load read-only execution-trade deploy key
+        uses: webfactory/ssh-agent@v0.9.1
+        with:
+          ssh-private-key: ${{ secrets.EXECUTION_TRADE_SSH_KEY }}
+
+      - name: Route the private dependency over SSH
+        run: >-
+          git config --global
+          url."git@github.com:KarneeshkarV/execution-trade.git".insteadOf
+          "https://github.com/KarneeshkarV/execution-trade.git"
+
       - name: Install dependencies
-        run: uv sync --all-groups
+        run: uv sync --frozen --all-groups
 
       - name: Run tests
-        run: uv run pytest
+        run: uv run pytest --cov=screener_bot --cov-report=term-missing
 
       - name: Run lint
         run: uv run ruff check $(git ls-files '*.py')

@@ -30,6 +30,35 @@ def _service(frames: dict[str, pd.DataFrame]) -> SignalService:
     return SignalService(price_fetcher=fetcher, fresh_price_fetcher=fetcher)
 
 
+def test_fetch_session_bar_returns_dated_ohlc() -> None:
+    target = date.today()
+    svc = _service(
+        {
+            "AAPL": _bars(
+                {
+                    target.isoformat(): {
+                        "open": 100.0,
+                        "high": 108.0,
+                        "low": 98.0,
+                        "close": 106.0,
+                    }
+                }
+            )
+        }
+    )
+
+    bar = svc.fetch_session_bar("AAPL", "us")
+
+    assert bar is not None
+    assert (bar.at, bar.open, bar.high, bar.low, bar.close) == (
+        target,
+        100.0,
+        108.0,
+        98.0,
+        106.0,
+    )
+
+
 class TestFetchOpenPrices:
     def test_returns_open_for_target_date(self) -> None:
         today = date.today()

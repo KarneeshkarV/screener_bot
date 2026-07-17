@@ -40,6 +40,7 @@ from .insights import (
 )
 from .ownership import OwnershipService
 from .paper.engine import PaperTradingEngine
+from .paper.execution_adapter import ExecutionTradePaperEngine
 from .paper.market_data import PaperMarketData
 from .paper.reporting import (
     format_daily_report,
@@ -366,6 +367,26 @@ async def _guard(config: BotConfig, update: Update) -> bool:
     return False
 
 
+PaperEngine = PaperTradingEngine | ExecutionTradePaperEngine
+
+
+def _default_paper_engine(config: BotConfig) -> PaperEngine:
+    if config.paper.engine == "legacy":
+        return PaperTradingEngine()
+    engine = ExecutionTradePaperEngine(config)
+    report = engine.migrate_legacy_state()
+    logging.info(
+        "execution-trade paper migration: portfolios=%d positions=%d "
+        "pending=%d trades=%d already_completed=%s",
+        report.portfolios,
+        report.positions,
+        report.pending_orders,
+        report.trades,
+        report.already_completed,
+    )
+    return engine
+
+
 def build_application(
     settings: EnvSettings,
     config: BotConfig,
@@ -374,7 +395,7 @@ def build_application(
     screener_service: ScheduledScreenerService | None = None,
     alert_service: AlertService | None = None,
     portfolio_repo: portfolio_store.PortfolioRepo | None = None,
-    paper_engine: PaperTradingEngine | None = None,
+    paper_engine: PaperEngine | None = None,
     insights_service: InsightsService | None = None,
     watchlist_store: WatchlistStore | None = None,
     paper_market_data: PaperMarketData | None = None,
@@ -389,7 +410,7 @@ def build_application(
     # Share the technical service (and its price cache) with the alert engine.
     alert_service = alert_service or AlertService(config, technical_service)
     portfolio_repo = portfolio_repo or portfolio_store.PortfolioRepo()
-    paper_engine = paper_engine or PaperTradingEngine()
+    paper_engine = paper_engine or _default_paper_engine(config)
     price_fetcher = getattr(technical_service, "price_fetcher", None)
     paper_market_data = paper_market_data or (
         PaperMarketData(price_fetcher) if price_fetcher else None
@@ -1444,7 +1465,7 @@ def _post_init(
     portfolio_refresh_callback,
     alert_callback,
     notifier: _AdminNotifier | None = None,
-    paper_engine: PaperTradingEngine | None = None,
+    paper_engine: PaperEngine | None = None,
     watchdog: JobWatchdog | None = None,
 ):
     async def post_init(app: Application) -> None:
@@ -1669,7 +1690,7 @@ _PAPER_WEEKLY_SUMMARY_TIME = "10:00"
 def _schedule_paper_trading_jobs(
     app: Application,
     config: BotConfig,
-    paper_engine: PaperTradingEngine,
+    paper_engine: PaperEngine,
     notifier: _AdminNotifier | None = None,
     watchdog: JobWatchdog | None = None,
 ) -> None:

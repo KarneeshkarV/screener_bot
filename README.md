@@ -52,6 +52,38 @@ and [Raise stop] when a paper position is open.
 
 Only chat IDs listed in `telegram.allowed_chat_ids` can use the bot.
 
+### Paper engine cutover
+
+The bot defaults to its legacy paper engine. To use the durable, risk-gated
+`execution-trade` engine, set the feature flag in `config/bot.yaml`:
+
+```yaml
+paper:
+  engine: execution_trade
+```
+
+Flip `paper.engine` only while the bot is stopped, not during a live deploy
+overlap: the migration snapshot must not race the legacy engine's scheduled
+jobs still writing the source tables.
+
+On the first startup with that flag, the bot copies each configured legacy
+portfolio, open position, pending order, enabled state, cash balance, and
+closed-trade history into execution-trade's account-scoped tables. The marker
+and copied state live in the same Turso database, so an interrupted migration
+is cleaned up and retried; an already completed migration is not applied
+twice. Existing execution-trade state without a migration marker is never
+overwritten.
+
+Legacy open positions may contain fractional shares while execution-trade
+places whole-share orders. Migration floors only open quantities and refunds
+the removed fraction at the slipped entry cost. Historical closed trades keep
+their fractional quantities. The four legacy tables are never modified.
+
+To roll back, stop the bot, change `paper.engine` to `legacy`, and restart. The
+legacy engine resumes from its untouched pre-cutover rows. Trades made after
+cutover are intentionally not mirrored back, so compare both engines during a
+paper-only observation window before treating the new state as authoritative.
+
 ### Alerts
 
 The bot runs a change-based check on every holding on a recurring interval

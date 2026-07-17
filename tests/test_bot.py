@@ -412,6 +412,37 @@ def test_build_application_constructs_default_services(monkeypatch) -> None:
     assert handler(app, "start") is not None
 
 
+def test_default_paper_engine_uses_flag_and_runs_migration(monkeypatch) -> None:
+    class FakeExecutionEngine:
+        def __init__(self, config) -> None:
+            self.config = config
+            self.migrated = False
+
+        def migrate_legacy_state(self):
+            self.migrated = True
+            return SimpleNamespace(
+                portfolios=1,
+                positions=2,
+                pending_orders=3,
+                trades=4,
+                already_completed=False,
+            )
+
+    monkeypatch.setattr(botmod, "ExecutionTradePaperEngine", FakeExecutionEngine)
+    config = _config(paper={"engine": "execution_trade"})
+
+    engine = botmod._default_paper_engine(config)
+
+    assert isinstance(engine, FakeExecutionEngine)
+    assert engine.migrated is True
+
+
+def test_default_paper_engine_keeps_legacy_default(monkeypatch) -> None:
+    sentinel = object()
+    monkeypatch.setattr(botmod, "PaperTradingEngine", lambda: sentinel)
+    assert botmod._default_paper_engine(_config()) is sentinel
+
+
 # --- simple command handlers -----------------------------------------------
 
 
