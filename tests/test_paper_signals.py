@@ -154,3 +154,21 @@ class TestFetchClosePrices:
         )
         prices = svc.fetch_close_prices(["AAPL"], "us")
         assert prices == {"AAPL": 106.0}
+
+    def test_exclude_today_returns_prior_session_close(self) -> None:
+        today = date.today()
+        svc = _service(
+            {
+                "AAPL": _bars(
+                    {
+                        (today - timedelta(days=1)).isoformat(): {
+                            "open": 100.0,
+                            "close": 101.0,
+                        },
+                        today.isoformat(): {"open": 105.0, "close": 106.0},
+                    }
+                )
+            }
+        )
+        prices = svc.fetch_close_prices(["AAPL"], "us", exclude_today=True)
+        assert prices == {"AAPL": 101.0}

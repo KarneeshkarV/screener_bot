@@ -13,6 +13,7 @@ portfolios:
     take_profit_pct: 0.15       # 15% take-profit
     trailing_stop_pct: 0.10     # 10% trailing stop
     slippage_bps: 10
+    charges_bps: 12   # ≈ Indian delivery: STT+exchange+stamp per side
     # tickers: null → uses strategy's default universe (TradingView top-500 by volume)
 
   us-aggressive:
@@ -24,4 +25,5 @@ portfolios:
     stop_loss_pct: 0.05
     trailing_stop_pct: 0.08
     slippage_bps: 5
+    charges_bps: 1    # ≈ SEC/TAF fees
     # tickers: AAPL,MSFT,NVDA,GOOGL,AMZN,META,TSLA,AMD,AVGO,CRM

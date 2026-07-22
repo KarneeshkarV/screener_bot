@@ -433,8 +433,15 @@ class SignalService:
         self,
         tickers: list[str],
         market: str,
+        *,
+        exclude_today: bool = False,
     ) -> dict[str, float]:
-        """Fetch latest close prices for mark-to-market valuation."""
+        """Fetch latest close prices for mark-to-market valuation.
+
+        When ``exclude_today`` is True, drop bars dated today before taking the
+        latest close.  Trailing-stop peaks must only ratchet on a completed
+        session's close (today's daily bar during market hours is in-progress).
+        """
         from screener.backtester.data import tv_to_yf
 
         end = date.today() + timedelta(days=1)
@@ -453,6 +460,10 @@ class SignalService:
             if bars is None or bars.empty:
                 continue
             bars = bars.sort_index()
+            if exclude_today:
+                bars = bars[bars.index.normalize() < pd.Timestamp(date.today())]
+                if bars.empty:
+                    continue
             closes = bars["close"].dropna()
             if not closes.empty:
                 prices[tv_sym] = float(closes.iloc[-1])

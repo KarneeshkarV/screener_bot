@@ -1,0 +1,3 @@
+# Local overrides for bot defaults. Only keys present here override.
+paper:
+  engine: execution_trade

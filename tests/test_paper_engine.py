@@ -218,6 +218,42 @@ class TestMorningFills:
         assert len(reports) == 1
         assert reports[0].actions == []
 
+    def test_missing_open_price_reports_error(self) -> None:
+        """When the provider has not published today's open, surface it on the report."""
+        store = MagicMock()
+        signals = MagicMock()
+
+        pf = _make_portfolio()
+        store.fetch_portfolios.return_value = [pf]
+        store.fetch_positions.return_value = [
+            _make_position(ticker="RELIANCE"),
+        ]
+        store.fetch_pending_orders.return_value = [
+            {
+                "id": 1,
+                "portfolio_id": 1,
+                "ticker": "RELIANCE",
+                "side": "sell",
+                "reason": "stop",
+                "signal_price": 2800.0,
+                "signal_date": "2024-06-01",
+            },
+        ]
+        store.delete_pending_orders.return_value = 1
+        signals.fetch_open_prices.return_value = {}
+        signals.fetch_close_prices.return_value = {}
+
+        engine = PaperTradingEngine(store=store, signal_service=signals)
+        reports = engine.run_morning_fills()
+
+        assert len(reports) == 1
+        assert reports[0].actions == []
+        assert any(
+            "RELIANCE" in err and "no open price" in err for err in reports[0].errors
+        )
+        store.delete_position.assert_not_called()
+        store.insert_trade.assert_not_called()
+
     def test_gap_stop_without_pending_orders_reports_updated_cash(self) -> None:
         """Regression: a gap-stop sell on a no-pending morning must be
         reflected in report.current_cash, not overwritten with stale cash."""
@@ -246,6 +282,74 @@ class TestMorningFills:
         expected_cash = 1_000.0 + 3000.0 * (1 - 10 / 10_000) * 10.0
         assert report.current_cash == pytest.approx(expected_cash)
         store.update_portfolio_cash.assert_called_once_with(1, expected_cash)
+
+    def test_same_day_pending_buy_is_not_filled(self) -> None:
+        """Fills require a session strictly later than signal_date."""
+        store = MagicMock()
+        signals = MagicMock()
+
+        pf = _make_portfolio()
+        store.fetch_portfolios.return_value = [pf]
+        store.fetch_positions.return_value = []
+        store.fetch_pending_orders.return_value = [
+            {
+                "id": 1,
+                "portfolio_id": 1,
+                "ticker": "RELIANCE",
+                "side": "buy",
+                "reason": "entry_signal",
+                "signal_price": 2800.0,
+                "signal_date": date.today().isoformat(),
+            },
+        ]
+        store.delete_pending_orders.return_value = 1
+        signals.fetch_open_prices.return_value = {"RELIANCE": 2810.0}
+        signals.fetch_close_prices.return_value = {}
+
+        engine = PaperTradingEngine(store=store, signal_service=signals)
+        reports = engine.run_morning_fills()
+
+        assert len(reports) == 1
+        buys = [a for a in reports[0].actions if a.side == "buy"]
+        assert buys == []
+        assert any(
+            "RELIANCE" in note and "strictly later session" in note
+            for note in reports[0].notes
+        )
+        store.insert_position.assert_not_called()
+
+    def test_buy_skipped_when_ticker_already_held(self) -> None:
+        """Pending buy for a ticker already in positions must not double-buy."""
+        store = MagicMock()
+        signals = MagicMock()
+
+        pf = _make_portfolio()
+        store.fetch_portfolios.return_value = [pf]
+        store.fetch_positions.return_value = [
+            _make_position(ticker="RELIANCE"),
+        ]
+        store.fetch_pending_orders.return_value = [
+            {
+                "id": 1,
+                "portfolio_id": 1,
+                "ticker": "RELIANCE",
+                "side": "buy",
+                "reason": "entry_signal",
+                "signal_price": 2800.0,
+                "signal_date": "2024-06-01",
+            },
+        ]
+        store.delete_pending_orders.return_value = 1
+        signals.fetch_open_prices.return_value = {"RELIANCE": 2810.0}
+        signals.fetch_close_prices.return_value = {"RELIANCE": 2810.0}
+
+        engine = PaperTradingEngine(store=store, signal_service=signals)
+        reports = engine.run_morning_fills()
+
+        assert len(reports) == 1
+        buys = [a for a in reports[0].actions if a.side == "buy"]
+        assert buys == []
+        store.insert_position.assert_not_called()
 
 
 class TestMetrics:

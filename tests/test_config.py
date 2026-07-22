@@ -9,11 +9,13 @@ from screener_bot.config import (
     AlertsConfig,
     BotConfig,
     EnvSettings,
+    PaperPortfolioConfig,
     PortfolioItem,
     ScheduledScreenerConfig,
     ScreenerCommandConfig,
     TelegramConfig,
     load_config,
+    load_paper_trading_config,
     load_settings,
 )
 
@@ -246,6 +248,49 @@ def test_yaml_can_select_execution_trade_paper_engine(monkeypatch, tmp_path) -> 
     )
     config = load_config(yaml_path=yaml_path)
     assert config.paper.engine == "execution_trade"
+    # Paper-only override leaves other sections at defaults.
+    assert config.paper.regime_gate is True
+    assert config.paper.blocked_regimes == ["bear"]
+    assert config.timezone == "Asia/Kolkata"
+    assert config.alerts == config_module.DEFAULT_ALERTS
+    assert config.scheduled_screener == config_module.DEFAULT_SCHEDULED_SCREENER
+    assert config.resilience == config_module.DEFAULT_RESILIENCE
+
+
+def test_paper_portfolio_charges_bps_defaults_to_zero() -> None:
+    pf = PaperPortfolioConfig()
+    assert pf.charges_bps == 0.0
+    assert pf.slippage_bps == 10
+
+
+def test_paper_portfolio_charges_bps_loads_from_yaml(tmp_path) -> None:
+    yaml_path = tmp_path / "paper_trading.yaml"
+    yaml_path.write_text(
+        """
+portfolios:
+  india-momentum:
+    market: india
+    strategy: rs_breakout
+    slippage_bps: 10
+    charges_bps: 12
+  us-aggressive:
+    market: us
+    strategy: rs_breakout
+    slippage_bps: 5
+    charges_bps: 1
+""",
+        encoding="utf-8",
+    )
+    cfg = load_paper_trading_config(yaml_path=yaml_path)
+    assert cfg.portfolios["india-momentum"].charges_bps == 12.0
+    assert cfg.portfolios["us-aggressive"].charges_bps == 1.0
+    # Omitted charges_bps keeps the model default.
+    bare = tmp_path / "bare.yaml"
+    bare.write_text(
+        "portfolios:\n  x:\n    market: india\n    strategy: rs_breakout\n",
+        encoding="utf-8",
+    )
+    assert load_paper_trading_config(yaml_path=bare).portfolios["x"].charges_bps == 0.0
 
 
 def test_yaml_overrides_resilience_partially(monkeypatch, tmp_path) -> None:

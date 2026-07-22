@@ -1679,7 +1679,7 @@ _INDIA_MORNING_TIME = "09:20"  # India market open
 # directly (see _schedule_paper_trading_jobs), so DST is handled automatically
 # rather than drifting via a fixed IST offset.
 _US_EVENING_TIME = "16:00"  # US market close (America/New_York)
-_US_MORNING_TIME = "09:30"  # US market open (America/New_York)
+_US_MORNING_TIME = "09:45"  # 15 min after the open so the provider has published today's daily bar (fills use the official session open, so the delay does not change fill prices)
 _US_MARKET_TZ = ZoneInfo("America/New_York")
 
 _PAPER_DAILY_SUMMARY_TIME = "18:00"
@@ -1756,8 +1756,22 @@ def _schedule_paper_trading_jobs(
                 paper_engine.run_morning_fills, None, market
             )
             _record(f"paper-morning-{market}", ok=True)
-            if market_reports and any(r.actions for r in market_reports):
-                report_text = format_daily_report(market_reports)
+            has_actions = any(r.actions for r in market_reports)
+            has_issues = any(r.errors or r.notes for r in market_reports)
+            if market_reports and (has_actions or has_issues):
+                if has_actions:
+                    # format_daily_report already appends ⚠️ errors and ℹ️ notes
+                    report_text = format_daily_report(market_reports)
+                else:
+                    lines = [
+                        f"📋 Paper Trading ({market.upper()}) morning: no fills."
+                    ]
+                    for report in market_reports:
+                        for error in report.errors:
+                            lines.append(f"⚠️ {error}")
+                        for note in report.notes:
+                            lines.append(f"ℹ️ {note}")
+                    report_text = "\n".join(lines)
                 for chat_id in targets:
                     for msg in split_messages(report_text):
                         try:

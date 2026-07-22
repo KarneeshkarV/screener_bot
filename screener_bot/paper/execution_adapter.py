@@ -46,25 +46,48 @@ logger = logging.getLogger(__name__)
 StoreFactory = Callable[[], Store]
 RegimeProvider = Callable[[str], str | None]
 
+# Older pinned execution-trade revisions lack charges_bps; plumb it only when present.
+_SUPPORTS_PORTFOLIO_CHARGES = "charges_bps" in PortfolioConfig.model_fields
+_SUPPORTS_PAPER_CHARGES = "charges_bps" in PaperConfig.model_fields
+_CHARGES_UNSUPPORTED_WARNED = False
+
+
+def _warn_charges_unsupported_once() -> None:
+    global _CHARGES_UNSUPPORTED_WARNED
+    if _CHARGES_UNSUPPORTED_WARNED:
+        return
+    _CHARGES_UNSUPPORTED_WARNED = True
+    logger.warning(
+        "installed execution-trade has no charges_bps; transaction charges "
+        "ignored — bump the dependency rev"
+    )
+
 
 def build_execution_config(config: BotConfig) -> Config:
-    portfolios = [
-        PortfolioConfig(
-            name=name,
-            market=portfolio.market,
-            exchange="NSE" if portfolio.market == "india" else "NASDAQ",
-            criteria=[portfolio.strategy],
-            capital=portfolio.initial_capital,
-            slots=portfolio.slots,
-            top_n=max(portfolio.slots * 3, 10),
-            stop_loss_pct=portfolio.stop_loss_pct,
-            take_profit_pct=portfolio.take_profit_pct,
-            trailing_stop_pct=portfolio.trailing_stop_pct,
-            slippage_bps=portfolio.slippage_bps,
-            enabled=portfolio.enabled,
+    portfolios = []
+    for name, portfolio in config.paper_trading.portfolios.items():
+        extra: dict = {}
+        if _SUPPORTS_PORTFOLIO_CHARGES:
+            extra["charges_bps"] = portfolio.charges_bps
+        elif portfolio.charges_bps:
+            _warn_charges_unsupported_once()
+        portfolios.append(
+            PortfolioConfig(
+                name=name,
+                market=portfolio.market,
+                exchange="NSE" if portfolio.market == "india" else "NASDAQ",
+                criteria=[portfolio.strategy],
+                capital=portfolio.initial_capital,
+                slots=portfolio.slots,
+                top_n=max(portfolio.slots * 3, 10),
+                stop_loss_pct=portfolio.stop_loss_pct,
+                take_profit_pct=portfolio.take_profit_pct,
+                trailing_stop_pct=portfolio.trailing_stop_pct,
+                slippage_bps=portfolio.slippage_bps,
+                enabled=portfolio.enabled,
+                **extra,
+            )
         )
-        for name, portfolio in config.paper_trading.portfolios.items()
-    ]
     largest_capital = max(
         (
             portfolio.initial_capital
@@ -179,11 +202,23 @@ class ExecutionTradePaperEngine:
 
     def _broker(self, store: Store, spec: BookSpec) -> PaperBroker:
         portfolio = spec.portfolio
+        extra: dict = {}
+        if _SUPPORTS_PAPER_CHARGES:
+            charges = getattr(portfolio, "charges_bps", None)
+            if charges is None:
+                bot_pf = self.bot_config.paper_trading.portfolios.get(portfolio.name)
+                charges = bot_pf.charges_bps if bot_pf is not None else 0.0
+            extra["charges_bps"] = float(charges or 0.0)
+        else:
+            bot_pf = self.bot_config.paper_trading.portfolios.get(portfolio.name)
+            if bot_pf is not None and bot_pf.charges_bps:
+                _warn_charges_unsupported_once()
         return PaperBroker(
             PaperConfig(
                 starting_cash=portfolio.capital,
                 slippage_bps=float(portfolio.slippage_bps or 0.0),
                 state_file=spec.state_file,
+                **extra,
             ),
             state_store=state_store_for(store, spec.account, spec.state_file),
         )

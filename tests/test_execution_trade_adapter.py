@@ -6,6 +6,7 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+from execution_trade.config import PaperConfig, PortfolioConfig
 from execution_trade.models import Side
 from execution_trade.paper.book import PaperBook
 from execution_trade.paper.cycle import book_specs
@@ -65,7 +66,9 @@ class FakeSignals:
         return {ticker: 105.0 for ticker in tickers}
 
 
-def _bot_config(*, engine: str = "execution_trade") -> BotConfig:
+def _bot_config(
+    *, engine: str = "execution_trade", charges_bps: float = 0.0
+) -> BotConfig:
     return BotConfig.model_validate(
         {
             "telegram": {"allowed_chat_ids": [1]},
@@ -80,6 +83,7 @@ def _bot_config(*, engine: str = "execution_trade") -> BotConfig:
                         "initial_capital": 100_000,
                         "slots": 2,
                         "slippage_bps": 10,
+                        "charges_bps": charges_bps,
                         "tickers": "TCS",
                     }
                 }
@@ -236,6 +240,26 @@ def test_execution_config_keeps_legacy_as_the_safe_default() -> None:
     execution = build_execution_config(config)
     assert execution.broker == "paper"
     assert execution.paper_policy.portfolios[0].exchange == "NSE"
+
+
+def test_build_execution_config_maps_charges_bps() -> None:
+    if "charges_bps" not in PortfolioConfig.model_fields:
+        pytest.skip("pinned execution-trade lacks charges_bps")
+    execution = build_execution_config(_bot_config(charges_bps=12.0))
+    assert execution.paper_policy.portfolios[0].charges_bps == pytest.approx(12.0)
+
+
+def test_broker_paper_config_maps_charges_bps(tmp_path: Path) -> None:
+    if "charges_bps" not in PaperConfig.model_fields:
+        pytest.skip("pinned execution-trade lacks charges_bps")
+    engine = ExecutionTradePaperEngine(
+        _bot_config(charges_bps=12.0),
+        store_factory=_factory(tmp_path / "charges.db"),
+    )
+    with engine._store_factory() as store:
+        spec = engine._specs()[0]
+        broker = engine._broker(store, spec)
+        assert broker.config.charges_bps == pytest.approx(12.0)
 
 
 def test_adapter_does_not_create_an_implicit_book_without_bot_portfolios(

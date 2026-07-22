@@ -183,6 +183,8 @@ class PaperPortfolioConfig(BaseModel):
     take_profit_pct: float | None = None
     trailing_stop_pct: float | None = None
     slippage_bps: float = 10
+    # Per-side transaction charges in bps (brokerage/STT/exchange/stamp), applied on top of slippage.
+    charges_bps: float = 0.0
     tickers: str | None = None
 
     @field_validator("strategy")

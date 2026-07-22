@@ -258,7 +258,16 @@ class PaperTradingEngine:
         portfolio_id = pf["id"]
         pending = self._store.fetch_pending_orders(portfolio_id)
 
-        if not pending:
+        today_iso = date.today().isoformat()
+        same_day = [o for o in pending if str(o.get("signal_date") or "") >= today_iso]
+        pending = [o for o in pending if str(o.get("signal_date") or "") < today_iso]
+        for order in same_day:
+            report.notes.append(
+                f"{order['ticker']}: pending {order['side']} expired (signal dated "
+                f"{order['signal_date']}; fills require a strictly later session)."
+            )
+
+        if not pending and not same_day:
             # _make_report seeded current_cash; _check_gap_stops updates it
             # when a gap-stop sell frees cash, so don't overwrite it here.
             self._check_gap_stops(pf, report)
@@ -277,6 +286,11 @@ class PaperTradingEngine:
         for order in pending:
             if order["side"] != "sell":
                 continue
+            if order["ticker"] not in open_prices:
+                report.errors.append(
+                    f"{order['ticker']}: no open price published yet; fill skipped"
+                )
+                continue
             action = self._fill_sell(pf, order, positions, open_prices, cash)
             if action:
                 cash += (
@@ -293,6 +307,11 @@ class PaperTradingEngine:
                 continue
             if len(positions) >= pf["slots"]:
                 break
+            if order["ticker"] not in open_prices:
+                report.errors.append(
+                    f"{order['ticker']}: no open price published yet; fill skipped"
+                )
+                continue
 
             action = self._fill_buy(pf, order, positions, open_prices, cash)
             if action:
@@ -389,6 +408,9 @@ class PaperTradingEngine:
         cash: float,
     ) -> TradeAction | None:
         ticker = order["ticker"]
+        if any(p["ticker"] == ticker for p in positions):
+            logger.warning("paper[%s] %s already held, skipping buy", pf["name"], ticker)
+            return None
         open_px = open_prices.get(ticker)
         if open_px is None:
             logger.warning(
@@ -527,7 +549,9 @@ class PaperTradingEngine:
             return
 
         tickers = [p["ticker"] for p in positions]
-        close_prices = self._signals.fetch_close_prices(tickers, pf["market"])
+        close_prices = self._signals.fetch_close_prices(
+            tickers, pf["market"], exclude_today=True
+        )
 
         for pos in positions:
             price = close_prices.get(pos["ticker"])
