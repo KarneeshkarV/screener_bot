@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from screener_bot.charts import render_equity_curve, render_price_chart
+from screener_bot.charts import render_price_chart
 
 
 def _ohlcv(periods: int, *, volume: bool = True) -> pd.DataFrame:
@@ -64,14 +64,3 @@ def test_each_chart_period_renders() -> None:
     for lookback in (21, 63, 126, 252):
         png = render_price_chart(_ohlcv(300), "AAPL", lookback=lookback)
         assert isinstance(png, bytes) and png[:4] == b"\x89PNG"
-
-
-def test_equity_curve_renders_with_enough_history() -> None:
-    png = render_equity_curve(
-        {"paper": [("2025-01-01", 100_000.0), ("2025-02-01", 105_000.0)]}
-    )
-    assert isinstance(png, bytes) and png[:4] == b"\x89PNG"
-
-
-def test_equity_curve_skips_insufficient_history() -> None:
-    assert render_equity_curve({"paper": [("2025-01-01", 100_000.0)]}) is None

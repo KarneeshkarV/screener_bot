@@ -20,7 +20,6 @@ def test_unauthorized_chat_logic() -> None:
     config = BotConfig.model_validate(
         {
             "telegram": {"allowed_chat_ids": [1]},
-            "portfolio": [{"symbol": "AAPL", "market": "us", "ruleset": "x"}],
             "rulesets": {"x": {}},
         }
     )
@@ -62,7 +61,6 @@ def test_schedules_configured_screener_times() -> None:
     config = BotConfig.model_validate(
         {
             "telegram": {"allowed_chat_ids": [1]},
-            "portfolio": [{"symbol": "AAPL", "market": "us", "ruleset": "x"}],
             "rulesets": {"x": {}},
             "scheduled_screener": {
                 "enabled": True,
@@ -101,7 +99,6 @@ def test_scheduled_screener_service_runs_command() -> None:
     config = BotConfig.model_validate(
         {
             "telegram": {"allowed_chat_ids": [1]},
-            "portfolio": [{"symbol": "AAPL", "market": "us", "ruleset": "x"}],
             "rulesets": {"x": {}},
             "scheduled_screener": {
                 "enabled": True,
@@ -127,7 +124,6 @@ def test_scheduled_screener_formats_csv_output() -> None:
     config = BotConfig.model_validate(
         {
             "telegram": {"allowed_chat_ids": [1]},
-            "portfolio": [{"symbol": "AAPL", "market": "us", "ruleset": "x"}],
             "rulesets": {"x": {}},
             "scheduled_screener": {
                 "commands": [
@@ -159,7 +155,6 @@ def test_scheduled_screener_parses_csv_after_progress_lines() -> None:
     config = BotConfig.model_validate(
         {
             "telegram": {"allowed_chat_ids": [1]},
-            "portfolio": [{"symbol": "AAPL", "market": "us", "ruleset": "x"}],
             "rulesets": {"x": {}},
             "scheduled_screener": {
                 "commands": [
@@ -199,7 +194,6 @@ def test_specific_screener_query_shows_all_rows() -> None:
     config = BotConfig.model_validate(
         {
             "telegram": {"allowed_chat_ids": [1]},
-            "portfolio": [{"symbol": "AAPL", "market": "us", "ruleset": "x"}],
             "rulesets": {"x": {}},
             "scheduled_screener": {
                 "commands": [
@@ -233,7 +227,6 @@ def test_delta_report_first_run_shows_all_rows_as_added(tmp_path) -> None:
     config = BotConfig.model_validate(
         {
             "telegram": {"allowed_chat_ids": [1]},
-            "portfolio": [{"symbol": "AAPL", "market": "us", "ruleset": "x"}],
             "rulesets": {"x": {}},
             "scheduled_screener": {
                 "commands": [
@@ -257,17 +250,15 @@ def test_delta_report_first_run_shows_all_rows_as_added(tmp_path) -> None:
     service = ScheduledScreenerService(config, tmp_path / "snapshots.json")
     report = asyncio.run(service.run())
 
-    assert "<b>Screener Changes</b>" in report
-    assert "<b>Added:</b> AAA, BBB" in report
-    assert "<b>Removed:</b>" not in report
+    assert report.startswith("<b>Screener - ")
+    assert "<b>India EMA - 2 new</b>\nAAA, BBB" in report
 
 
-def test_delta_report_shows_added_and_removed_only(tmp_path) -> None:
+def test_delta_report_shows_new_symbols_only(tmp_path) -> None:
     snapshot_path = tmp_path / "snapshots.json"
     first_config = BotConfig.model_validate(
         {
             "telegram": {"allowed_chat_ids": [1]},
-            "portfolio": [{"symbol": "AAPL", "market": "us", "ruleset": "x"}],
             "rulesets": {"x": {}},
             "scheduled_screener": {
                 "commands": [
@@ -290,7 +281,6 @@ def test_delta_report_shows_added_and_removed_only(tmp_path) -> None:
     second_config = BotConfig.model_validate(
         {
             "telegram": {"allowed_chat_ids": [1]},
-            "portfolio": [{"symbol": "AAPL", "market": "us", "ruleset": "x"}],
             "rulesets": {"x": {}},
             "scheduled_screener": {
                 "commands": [
@@ -314,6 +304,6 @@ def test_delta_report_shows_added_and_removed_only(tmp_path) -> None:
     asyncio.run(ScheduledScreenerService(first_config, snapshot_path).run())
     report = asyncio.run(ScheduledScreenerService(second_config, snapshot_path).run())
 
-    assert "<b>Added:</b> CCC" in report
-    assert "<b>Removed:</b> BBB" in report
-    assert "AAA,11" not in report
+    assert "<b>India EMA - 1 new</b>\nCCC" in report
+    assert "BBB" not in report  # removals are not reported
+    assert "AAA" not in report

@@ -176,7 +176,7 @@ def test_format_seasonality_table_and_current_month() -> None:
     _, report = service.seasonality("AAPL", "us")
     assert report is not None
     text = format_seasonality("AAPL", "us", report)
-    assert text.startswith("<b>📅 Seasonality — AAPL</b>")
+    assert text.startswith("<b>Seasonality - AAPL</b> US")
     assert "<pre>" in text and "</pre>" in text
     assert "Win%" in text
     current = calendar.month_abbr[date.today().month]
@@ -204,7 +204,7 @@ def test_format_unusual_volume_without_event() -> None:
 
 def test_format_position_size_math() -> None:
     text = format_position_size("AAPL", "us", 100.0, 90.0, 1.0, 1_000_000.0, 2.5)
-    assert "Position size — AAPL" in text
+    assert "Position size - AAPL" in text
     assert "Risk/share:</b> $10.00" in text
     assert "$10,000.00" in text  # risk budget
     assert "Shares:</b> 1,000" in text

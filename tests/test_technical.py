@@ -4,7 +4,7 @@ from datetime import date
 
 import pandas as pd
 
-from screener_bot.config import BotConfig
+from screener_bot.config import BotConfig, WatchItem
 from screener_bot.technical import TechnicalService
 
 
@@ -16,13 +16,13 @@ class StubFetcher:
         return {ticker: self.frames.get(ticker, pd.DataFrame()) for ticker in tickers}
 
 
+_AAPL = [WatchItem(symbol="AAPL", market="us", ruleset="swing")]
+
+
 def _config() -> BotConfig:
     return BotConfig.model_validate(
         {
             "telegram": {"allowed_chat_ids": [1]},
-            "portfolio": [
-                {"symbol": "AAPL", "market": "us", "ruleset": "swing"},
-            ],
             "rulesets": {
                 "swing": {
                     "entry": {"all": [{"expression": "rsi(close, 14) > 55"}]},
@@ -52,9 +52,9 @@ def test_computes_technical_snapshot() -> None:
         },
         index=idx,
     )
-    statuses = TechnicalService(
-        _config(), StubFetcher({"AAPL": frame})
-    ).check_portfolio()
+    statuses = TechnicalService(_config(), StubFetcher({"AAPL": frame})).check_items(
+        _AAPL
+    )
     assert len(statuses) == 1
     assert statuses[0].close == 179
     assert statuses[0].entry.matched is True
@@ -62,7 +62,7 @@ def test_computes_technical_snapshot() -> None:
 
 
 def test_handles_empty_price_data() -> None:
-    statuses = TechnicalService(_config(), StubFetcher({})).check_portfolio()
+    statuses = TechnicalService(_config(), StubFetcher({})).check_items(_AAPL)
     assert statuses[0].error == "No price data available"
 
 
@@ -96,38 +96,36 @@ def _frame(periods: int = 260) -> pd.DataFrame:
     )
 
 
-# --- check_portfolio extras ------------------------------------------------
+# --- check_items extras ------------------------------------------------
 
 
-def test_check_portfolio_unknown_ruleset() -> None:
+def test_check_items_unknown_ruleset() -> None:
     config = BotConfig.model_validate(
         {
             "telegram": {"allowed_chat_ids": [1]},
-            "portfolio": [{"symbol": "AAPL", "market": "us", "ruleset": "missing"}],
             "rulesets": {"x": {}},
         }
     )
-    statuses = TechnicalService(
-        config, StubFetcher({"AAPL": _frame(20)})
-    ).check_portfolio()
+    statuses = TechnicalService(config, StubFetcher({"AAPL": _frame(20)})).check_items(
+        [WatchItem(symbol="AAPL", market="us", ruleset="missing")]
+    )
     assert "Unknown ruleset" in (statuses[0].entry.error or "")
     assert "Unknown ruleset" in (statuses[0].exit.error or "")
 
 
-def test_check_portfolio_snapshot_error_is_captured() -> None:
+def test_check_items_snapshot_error_is_captured() -> None:
     config = BotConfig.model_validate(
         {
             "telegram": {"allowed_chat_ids": [1]},
-            "portfolio": [{"symbol": "AAPL", "market": "us", "ruleset": "x"}],
             "rulesets": {"x": {}},
             "technical_snapshot": {
                 "expressions": [{"label": "Bad", "expression": "undefinedfunc(close)"}]
             },
         }
     )
-    statuses = TechnicalService(
-        config, StubFetcher({"AAPL": _frame(20)})
-    ).check_portfolio()
+    statuses = TechnicalService(config, StubFetcher({"AAPL": _frame(20)})).check_items(
+        [WatchItem(symbol="AAPL", market="us", ruleset="x")]
+    )
     assert statuses[0].snapshot[0].error is not None
     assert statuses[0].avg_volume_20 is not None
     assert statuses[0].last_volume == 1000.0
@@ -310,21 +308,21 @@ def _recent_frame(periods: int, *, spike_last_volume: bool = False) -> pd.DataFr
     )
 
 
-def test_check_portfolio_computes_volume_metrics_on_spike() -> None:
+def test_check_items_computes_volume_metrics_on_spike() -> None:
     frame = _recent_frame(120, spike_last_volume=True)
-    statuses = TechnicalService(
-        _config(), StubFetcher({"AAPL": frame})
-    ).check_portfolio()
+    statuses = TechnicalService(_config(), StubFetcher({"AAPL": frame})).check_items(
+        _AAPL
+    )
     status = statuses[0]
     assert status.volume_rvol is not None and status.volume_rvol > 2.0
     assert status.volume_z is not None and status.volume_z > 2.0
 
 
-def test_check_portfolio_volume_metrics_none_for_stale_bars() -> None:
+def test_check_items_volume_metrics_none_for_stale_bars() -> None:
     # Frame ends long before today -> the detector refuses a stale reading.
     statuses = TechnicalService(
         _config(), StubFetcher({"AAPL": _frame(120)})
-    ).check_portfolio()
+    ).check_items(_AAPL)
     status = statuses[0]
     assert status.volume_z is None
     assert status.volume_rvol is None
@@ -340,7 +338,7 @@ def test_volume_metrics_detector_failure_is_swallowed(monkeypatch) -> None:
     monkeypatch.setattr(tech, "detect_ticker", boom)
     statuses = TechnicalService(
         _config(), StubFetcher({"AAPL": _recent_frame(120)})
-    ).check_portfolio()
+    ).check_items(_AAPL)
     assert statuses[0].volume_z is None
     assert statuses[0].volume_rvol is None
     assert statuses[0].close is not None

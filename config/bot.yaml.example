@@ -5,8 +5,8 @@
 # absent the bot runs on the defaults documented below. Any section you omit
 # keeps its default; within a section, omitted keys fall back to the default.
 #
-# NOTE: portfolio holdings come from Turso (table `bot_portfolio`) and Telegram
-# settings come from `.env` — neither is read from this file.
+# NOTE: the watchlist lives in Turso (table `bot_watchlist`) and Telegram
+# settings come from `.env`. Neither is read from this file.
 
 # IANA timezone used for scheduled job times and report timestamps.
 timezone: Asia/Kolkata
@@ -67,24 +67,14 @@ scheduled_screener:
       universe_size: 200
       workers: 10
 
-# Per-holding change alerts (hourly diff engine).
+# Watchlist change alerts (diff engine). Runs only while the India or the US
+# market is open.
 alerts:
   enabled: true
   interval_minutes: 60         # how often the alert check runs
-  near_high_pct: 15.0          # flag when within this % of the 52-week high
-  near_stop_pct: 3.0           # flag when within this % above the stop-loss
   volume_spike_multiple: 2.0   # flag when RVOL >= N x the 20-day average
   volume_z_threshold: 2.0      # or when the 90-day volume z-score >= N
   # chat_ids: []               # defaults to telegram.allowed_chat_ids
-
-# Paper-trading entry gate. Exits and stops always run. Missing benchmark data
-# fails open and allows entries.
-paper:
-  # Keep `legacy` as an instant rollback path until execution_trade has been
-  # compared over several complete evening/morning cycles.
-  engine: legacy  # legacy | execution_trade
-  regime_gate: true
-  blocked_regimes: [bear]
 
 # Retry + circuit-breaker knobs for the yfinance price fetch path. Transient
 # failures retry with exponential backoff; after `failure_threshold`
@@ -97,7 +87,7 @@ resilience:
   failure_threshold: 5         # consecutive failures before the breaker opens
   cooldown_seconds: 60.0       # how long the breaker stays open
 
-# Named entry/exit rule groups referenced by portfolio items.
+# Named entry/exit rule groups. Watchlist symbols use `swing_momentum`.
 rulesets:
   swing_momentum:
     entry:
@@ -109,7 +99,7 @@ rulesets:
         - expression: "rsi(close, 14) < 45"
         - expression: "close < ema(close, 20)"
 
-# Expressions shown in the per-holding technical snapshot.
+# Expressions shown in the per-symbol technical snapshot.
 technical_snapshot:
   expressions:
     - label: RSI 14

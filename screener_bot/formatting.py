@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
 from html import escape
 from typing import Any
 
-from .ownership import OwnershipStatus
-from .technical import DetailStatus, TechnicalStatus
+from .technical import DetailStatus
 
 
 TELEGRAM_LIMIT = 4096
@@ -22,121 +20,20 @@ def _fmt_number(value: Any, digits: int = 2) -> str:
     return str(value)
 
 
-def _fmt_delta(value: float | None) -> str:
-    if value is None:
-        return "n/a"
-    return f"{value:+.2f} pp"
-
-
-def _fmt_rule(value: bool | None) -> str:
-    if value is None:
-        return "n/a"
-    return "yes" if value else "no"
-
-
 def _currency(market: str) -> str:
     return "₹" if market == "india" else "$"
 
 
-def _fmt_pnl(close: float, avg_price: float, market: str) -> str:
-    cur = _currency(market)
-    diff = close - avg_price
-    pct = (diff / avg_price) * 100
-    sign = "+" if diff >= 0 else "-"
-    return f"{sign}{cur}{abs(diff):.2f} ({sign}{abs(pct):.2f}%)"
-
-
-def _signal(matched: bool | None) -> str:
-    if matched is True:
-        return "✅ Yes"
-    if matched is False:
-        return "❌ No"
-    return "—"
-
-
-def format_portfolio_report(
-    technical: Iterable[TechnicalStatus],
-    ownership: dict[str, OwnershipStatus],
-) -> str:
-    lines = ["<b>📊 Portfolio Check</b>"]
-    divider = "┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄"
-
-    for status in technical:
-        item = status.item
-        cur = _currency(item.market)
-        flag = "🇮🇳" if item.market == "india" else "🇺🇸"
-        symbol = item.symbol.split(":")[-1]
-
-        lines.append("")
-        lines.append(divider)
-        lines.append(f"{flag} <b>{escape(symbol)}</b>")
-
-        if status.error:
-            lines.append(f"  <b>Price:</b> {escape(status.error)}")
-        else:
-            daily = (
-                f"  ({status.daily_change_pct:+.2f}%)"
-                if status.daily_change_pct is not None
-                else ""
-            )
-            lines.append(f"  <b>Price:</b> {cur}{_fmt_number(status.close)}{daily}")
-
-            if item.avg_price is not None and status.close is not None:
-                lines.append(
-                    f"  <b>Avg Cost:</b> {cur}{_fmt_number(item.avg_price)}  "
-                    f"<b>P&amp;L:</b> {escape(_fmt_pnl(status.close, item.avg_price, item.market))}"
-                )
-
-        if status.snapshot:
-            parts = []
-            for result in status.snapshot:
-                val = "n/a" if result.error else _fmt_number(result.value)
-                parts.append(f"{escape(result.label)}: <b>{escape(val)}</b>")
-            lines.append("  " + "  ·  ".join(parts))
-
-        lines.append(
-            f"  <b>Entry:</b> {_signal(status.entry.matched)}    "
-            f"<b>Exit:</b> {_signal(status.exit.matched)}"
-        )
-
-        owner = ownership.get(item.symbol)
-        if owner is not None:
-            if owner.market == "india":
-                quarter = (
-                    f" <i>{escape(owner.latest_quarter)}</i>"
-                    if owner.latest_quarter
-                    else ""
-                )
-                lines.append(f"  <b>Shareholding{quarter}:</b>")
-                lines.append(
-                    f"    Promoter <b>{_fmt_number(owner.promoter_pct_latest)}%</b> ({_fmt_delta(owner.promoter_change)})"
-                    f"  ·  FII <b>{_fmt_number(owner.fii_pct_latest)}%</b> ({_fmt_delta(owner.fii_change)})"
-                    f"  ·  DII <b>{_fmt_number(owner.dii_pct_latest)}%</b> ({_fmt_delta(owner.dii_change)})"
-                )
-                if owner.error:
-                    lines.append(f"  <i>Note: {escape(owner.error)}</i>")
-            else:
-                lines.append(
-                    f"  <b>Insiders 6m:</b> "
-                    f"net <b>{_fmt_number(owner.yf_net_shares_6m, 0)}</b> shares  "
-                    f"(<b>{_fmt_number(owner.yf_net_pct_6m)}%</b>)"
-                )
-                if owner.error:
-                    lines.append(f"  <i>Note: {escape(owner.error)}</i>")
-
-    return "\n".join(lines)
-
-
 def _rsi_zone(value: float) -> str:
     if value >= 70:
-        return "overbought 🔴"
+        return "overbought"
     if value >= 55:
-        return "bullish 🟢"
+        return "bullish"
     if value <= 30:
-        return "oversold 🟣"
+        return "oversold"
     if value <= 45:
-        return "bearish 🔻"
-    return "neutral ⚪"
+        return "bearish"
+    return "neutral"
 
 
 def _vs(close: float, level: float | None) -> str:
@@ -149,8 +46,8 @@ def _vs(close: float, level: float | None) -> str:
 
 def format_detail_report(status: DetailStatus) -> str:
     sym = status.symbol.split(":")[-1]
-    flag = "🇮🇳" if status.market == "india" else "🇺🇸" if status.market == "us" else ""
-    lines = [f"<b>📈 {escape(sym)}</b> {flag}".rstrip()]
+    market = {"india": "India", "us": "US"}.get(status.market or "", "")
+    lines = [f"<b>{escape(sym)}</b> {market}".rstrip()]
 
     if status.error and status.close is None:
         lines.append(f"<i>{escape(status.error)}</i>")
@@ -180,9 +77,9 @@ def format_detail_report(status: DetailStatus) -> str:
 
     if status.sma50 is not None and status.sma200 is not None:
         if status.sma50 >= status.sma200:
-            lines.append("<b>Trend:</b> golden cross — SMA50 ≥ SMA200 ✅")
+            lines.append("<b>Trend:</b> golden cross - SMA50 ≥ SMA200")
         else:
-            lines.append("<b>Trend:</b> death cross — SMA50 &lt; SMA200 ⚠️")
+            lines.append("<b>Trend:</b> death cross - SMA50 &lt; SMA200")
 
     if status.atr14 is not None and close:
         atr_pct = (status.atr14 / close) * 100

@@ -17,18 +17,18 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import portfolio_store
+from . import turso
 
 logger = logging.getLogger(__name__)
 
 TABLE_NAME = "bot_watchlist"
 
 
-def connect() -> portfolio_store._Client | None:
-    return portfolio_store.connect()
+def connect() -> turso.Client | None:
+    return turso.connect()
 
 
-def _ensure_table(client: portfolio_store._Client) -> None:
+def _ensure_table(client: turso.Client) -> None:
     client.execute(
         f"""
         CREATE TABLE IF NOT EXISTS {TABLE_NAME} (

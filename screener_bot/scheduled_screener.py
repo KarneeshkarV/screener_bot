@@ -61,17 +61,25 @@ class ScheduledScreenerService:
         configured = self.config.scheduled_screener.chat_ids
         return configured or self.config.telegram.allowed_chat_ids
 
-    async def run(self, query: str | None = None, full_list: bool = False) -> str:
+    async def run(
+        self, query: str | None = None, full_list: bool = False, quiet: bool = False
+    ) -> str | None:
+        """Run the matching screens and return the report.
+
+        The default report lists only new symbols. With ``quiet`` it returns
+        None when no screen has a new symbol and no screen failed, so a
+        scheduled run sends nothing.
+        """
         self.last_added = []
         cfg = self.config.scheduled_screener
         commands = _matching_commands(cfg.commands, query)
         if not commands:
             if query:
                 return (
-                    f"<b>Screener Job</b>\n"
+                    f"<b>Screener</b>\n"
                     f"No screener command matched <code>{escape(query)}</code>."
                 )
-            return "<b>Screener Job</b>\nNo screener commands configured."
+            return "<b>Screener</b>\nNo screener commands configured."
 
         results = []
         for command in commands:
@@ -83,6 +91,10 @@ class ScheduledScreenerService:
         report, changed = self._format_delta_report(results, snapshots)
         if changed:
             await asyncio.to_thread(self._save_snapshots, snapshots)
+        if report is None:
+            if quiet:
+                return None
+            return f"{self._header()}\n\nNo new symbols since the last run."
         return report
 
     async def _run_command(self, command: ScreenerCommandConfig) -> CommandResult:
@@ -146,8 +158,7 @@ class ScheduledScreenerService:
     def _format_report(
         self, results: list[CommandResult], show_all: bool = False
     ) -> str:
-        timestamp = self._now().strftime("%Y-%m-%d %H:%M")
-        lines = [f"<b>Screener Job</b> <i>{escape(timestamp)}</i>"]
+        lines = [self._header()]
         for result in results:
             lines.append("")
             lines.append(
@@ -164,49 +175,66 @@ class ScheduledScreenerService:
 
     def _format_delta_report(
         self, results: list[CommandResult], snapshots: dict[str, list[str]]
-    ) -> tuple[str, bool]:
-        timestamp = self._now().strftime("%Y-%m-%d %H:%M")
-        lines = [f"<b>Screener Changes</b> <i>{escape(timestamp)}</i>"]
+    ) -> tuple[str | None, bool]:
+        """Return (report, snapshots changed); report is None if nothing to say."""
+        sections: list[str] = []
+        failures: list[str] = []
         changed = False
 
         for result in results:
-            lines.append("")
-            lines.append(
-                f"<b>{escape(result.config.label)}</b> ({escape(_status(result))})"
-            )
-
+            label = result.config.label
             rows = _result_rows(result)
-            if _succeeded(result) and rows:
-                current = sorted(
-                    {
-                        identity
-                        for row in rows
-                        if (identity := _row_identity(row)) is not None
-                    }
+            if _succeeded(result) and not rows:
+                # Zero rows can be a quiet day or a failed upstream fetch, so
+                # keep the baseline and say nothing.
+                logger.info("screen %s returned no rows", label)
+                continue
+            if not _succeeded(result):
+                # A failed run must not touch the snapshot baseline. The digest
+                # names the failure on one line; the detail goes to the log.
+                reason = _status(result)
+                failures.append(f"{label} ({reason})")
+                logger.warning(
+                    "screen %s failed (%s): %s",
+                    label,
+                    reason,
+                    _truncate(result.stderr.strip() or result.stdout.strip()),
                 )
-                previous = snapshots.get(result.config.label)
-                previous_set = set(previous or [])
-                current_set = set(current)
-                added = sorted(current_set - previous_set)
-                removed = sorted(previous_set - current_set)
-                if previous is None:
-                    added = current
-                    removed = []
+                continue
 
-                lines.extend(_format_delta_rows(added, removed))
-                snapshots[result.config.label] = current
-                changed = True
-                # Record newly-added symbols (with the command's market, if
-                # known) so the report can carry inline action buttons.
-                market = result.config.market or ""
-                self.last_added.extend((symbol, market) for symbol in added)
-            elif result.config.kind is not None:
-                # A failed in-process run must not touch the snapshot baseline.
-                lines.extend(_in_process_note(result))
-            else:
-                lines.extend(_subprocess_body(result, show_all=False))
+            current = sorted(
+                {
+                    identity
+                    for row in rows
+                    if (identity := _row_identity(row)) is not None
+                }
+            )
+            previous = snapshots.get(label)
+            added = (
+                current if previous is None else sorted(set(current) - set(previous))
+            )
+            snapshots[label] = current
+            changed = True
+            if not added:
+                continue
+            sections.append(
+                f"<b>{escape(label)} - {len(added)} new</b>\n{escape(', '.join(added))}"
+            )
+            # Record newly-added symbols (with the command's market, if
+            # known) so the report can carry inline action buttons.
+            market = result.config.market or ""
+            self.last_added.extend((symbol, market) for symbol in added)
 
+        if not sections and not failures:
+            return None, changed
+        lines = [self._header(), *(f"\n{section}" for section in sections)]
+        if failures:
+            lines.append("")
+            lines.append(f"Failed: {escape(', '.join(failures))}")
         return "\n".join(lines), changed
+
+    def _header(self) -> str:
+        return f"<b>Screener - {escape(self._now().strftime('%d %b %H:%M'))}</b>"
 
     def _now(self) -> datetime:
         return datetime.now(ZoneInfo(self.config.timezone))
@@ -375,17 +403,6 @@ def _row_identity(row: dict[str, str]) -> str | None:
         if value:
             return value
     return None
-
-
-def _format_delta_rows(added: list[str], removed: list[str]) -> list[str]:
-    if not added and not removed:
-        return ["<i>No changes since last run.</i>"]
-    lines = []
-    if added:
-        lines.append(f"<b>Added:</b> {escape(', '.join(added))}")
-    if removed:
-        lines.append(f"<b>Removed:</b> {escape(', '.join(removed))}")
-    return lines
 
 
 def _parse_csv_rows(output: str) -> list[dict[str, str]]:
@@ -575,7 +592,7 @@ def _filter_stderr(error: str, success: bool) -> str:
     if network_failures:
         kept = [line for line in lines if line not in network_failures]
         kept.append(
-            f"⚠️ {len(network_failures)} network failures (data source unreachable)"
+            f"{len(network_failures)} network failures (data source unreachable)"
         )
         lines = kept
     return "\n".join(lines)
@@ -588,6 +605,7 @@ async def send_screener_report(
     query: str | None = None,
     full_list: bool = False,
     keyboard_factory: Callable[[ScheduledScreenerService], object] | None = None,
+    quiet: bool = False,
 ) -> None:
     lock: asyncio.Lock | None = getattr(service, "run_lock", None)
     if lock is not None and lock.locked():
@@ -596,7 +614,10 @@ async def send_screener_report(
     if lock is None:  # stub services without a lock get a throwaway one
         lock = asyncio.Lock()
     async with lock:
-        report = await service.run(query=query, full_list=full_list)
+        report = await service.run(query=query, full_list=full_list, quiet=quiet)
+        if report is None:
+            logger.info("screener run: nothing new, no report sent")
+            return
         # Build any inline keyboard after the run so it reflects the delta.
         markup = keyboard_factory(service) if keyboard_factory is not None else None
         targets = chat_ids or service.chat_ids()

@@ -22,7 +22,6 @@ from screener_bot.scheduled_screener import (
     _fmt_pct,
     _fmt_shares,
     _fmt_signed,
-    _format_delta_rows,
     _format_output,
     _format_rows,
     _matching_commands,
@@ -123,13 +122,6 @@ def test_row_identity() -> None:
     assert _row_identity({"symbol": "CCC"}) == "CCC"
     assert _row_identity({"other": "x"}) is None
     assert _row_identity({"name": "  "}) is None
-
-
-def test_format_delta_rows() -> None:
-    assert _format_delta_rows([], []) == ["<i>No changes since last run.</i>"]
-    out = _format_delta_rows(["AAA"], ["BBB"])
-    assert any("Added" in line for line in out)
-    assert any("Removed" in line for line in out)
 
 
 def test_extra_count() -> None:
@@ -296,11 +288,14 @@ def test_delta_report_non_csv_falls_back_to_output(tmp_path) -> None:
         ]
     )
     report = run(ScheduledScreenerService(config, tmp_path / "s.json").run())
-    assert "Weird" in report
-    assert "hello world one" in report
+    assert "No new symbols since the last run." in report
+    full = run(
+        ScheduledScreenerService(config, tmp_path / "s.json").run(full_list=True)
+    )
+    assert "hello world one" in full
 
 
-def test_delta_report_error_branch(tmp_path) -> None:
+def test_delta_report_error_branch(tmp_path, caplog) -> None:
     config = _cfg(
         commands=[
             {
@@ -311,9 +306,12 @@ def test_delta_report_error_branch(tmp_path) -> None:
             }
         ]
     )
-    report = run(ScheduledScreenerService(config, tmp_path / "s.json").run())
-    assert "exit 2" in report
-    assert "boom error" in report
+    with caplog.at_level(logging.WARNING, logger=scheduled_module.__name__):
+        report = run(ScheduledScreenerService(config, tmp_path / "s.json").run())
+    assert "Failed: Err (exit 2)" in report
+    # The digest stays one line; the stderr detail goes to the log.
+    assert "boom error" not in report
+    assert "boom error" in caplog.text
 
 
 def test_delta_report_no_output_branch(tmp_path) -> None:
@@ -321,7 +319,7 @@ def test_delta_report_no_output_branch(tmp_path) -> None:
         commands=[{"label": "Empty", "command": _py("import sys; sys.exit(3)")}]
     )
     report = run(ScheduledScreenerService(config, tmp_path / "s.json").run())
-    assert "No output." in report
+    assert "Failed: Empty (exit 3)" in report
 
 
 def test_load_snapshots_ignores_non_dict(tmp_path) -> None:
@@ -338,7 +336,7 @@ def test_load_snapshots_ignores_non_dict(tmp_path) -> None:
         ]
     )
     report = run(ScheduledScreenerService(config, path).run())
-    assert "Added:" in report
+    assert "<b>India EMA - 1 new</b>\nAAA" in report
 
 
 def test_save_snapshots_oserror_is_swallowed(tmp_path) -> None:
@@ -356,7 +354,7 @@ def test_save_snapshots_oserror_is_swallowed(tmp_path) -> None:
         ]
     )
     report = run(ScheduledScreenerService(config, path).run())
-    assert "Added:" in report  # produced despite snapshot persistence failing
+    assert "1 new" in report  # produced despite snapshot persistence failing
 
 
 def test_save_snapshots_atomic_survives_replace_failure(
@@ -476,8 +474,8 @@ def test_delta_report_prefers_turso_snapshots(tmp_path, monkeypatch) -> None:
     config = _cfg(commands=[_EMA_CSV_CMD])
     report = run(ScheduledScreenerService(config, path).run())
 
-    assert "Added:</b> BBB" in report
-    assert "Removed:</b> AAA" in report
+    assert "<b>India EMA - 1 new</b>\nBBB" in report
+    assert "AAA" not in report  # removals are not reported
     assert scheduled_module.SNAPSHOT_KEY in saved
     assert json.loads(saved[scheduled_module.SNAPSHOT_KEY]) == {"India EMA": ["BBB"]}
     # The local file mirror is refreshed too.
@@ -495,8 +493,9 @@ def test_delta_report_falls_back_to_file_when_turso_empty(
     config = _cfg(commands=[_EMA_CSV_CMD])
     report = run(ScheduledScreenerService(config, path).run())
 
-    assert "Removed:</b> AAA" in report
-    assert "Added:" not in report  # BBB was already present in the file snapshot
+    # BBB was already present in the file snapshot, so nothing is new.
+    assert "No new symbols since the last run." in report
+    assert "BBB" not in report
 
 
 def test_delta_report_falls_back_when_turso_blob_is_invalid_json(
@@ -510,7 +509,7 @@ def test_delta_report_falls_back_when_turso_blob_is_invalid_json(
     config = _cfg(commands=[_EMA_CSV_CMD])
     report = run(ScheduledScreenerService(config, path).run())
 
-    assert "No changes since last run." in report
+    assert "No new symbols since the last run." in report
 
 
 def test_turso_client_errors_never_crash_a_screener_run(tmp_path, monkeypatch) -> None:
@@ -528,8 +527,7 @@ def test_turso_client_errors_never_crash_a_screener_run(tmp_path, monkeypatch) -
     config = _cfg(commands=[_EMA_CSV_CMD])
     report = run(ScheduledScreenerService(config, path).run())
 
-    assert "Added:</b> BBB" in report
-    assert "Removed:</b> AAA" in report
+    assert "<b>India EMA - 1 new</b>\nBBB" in report
     # State still persisted locally despite Turso being down.
     assert json.loads(path.read_text()) == {"India EMA": ["BBB"]}
 
@@ -571,9 +569,7 @@ def test_in_process_success_delta(tmp_path, monkeypatch) -> None:
     service = ScheduledScreenerService(config, tmp_path / "s.json")
     report = run(service.run())
 
-    assert "(ok)" in report
-    assert "Added:" in report
-    assert "AAA" in report and "BBB" in report
+    assert "<b>India EMA - 2 new</b>\nAAA, BBB" in report
     # First in-process run seeds the snapshot baseline.
     assert json.loads((tmp_path / "s.json").read_text()) == {
         "India EMA": ["AAA", "BBB"]
@@ -632,8 +628,8 @@ def test_in_process_delta_between_runs(tmp_path, monkeypatch) -> None:
     config = _cfg(commands=[_screen_cmd()])
     report = run(ScheduledScreenerService(config, path).run())
 
-    assert "Added:</b> CCC" in report
-    assert "Removed:</b> AAA" in report
+    assert "<b>India EMA - 1 new</b>\nCCC" in report
+    assert "AAA" not in report
     assert json.loads(path.read_text()) == {"India EMA": ["BBB", "CCC"]}
 
 
@@ -658,9 +654,8 @@ def test_in_process_failure_isolated_and_preserves_baseline(
     )
     report = run(ScheduledScreenerService(config, path).run())
 
-    assert "(error)" in report
-    assert "network down" in report
-    assert "Added:</b> AAA" in report
+    assert "<b>India EMA - 1 new</b>\nAAA" in report
+    assert report.endswith("\n\nFailed: India GARP (error)")
     # The good screen persisted; the failed one kept its previous baseline.
     assert json.loads(path.read_text()) == {
         "India EMA": ["AAA"],
@@ -672,8 +667,19 @@ def test_in_process_empty_rows_note(tmp_path, monkeypatch) -> None:
     _isolate_local_only(monkeypatch)
     monkeypatch.setattr(scheduled_module.screener_runner, "run", lambda command: [])
     config = _cfg(commands=[_screen_cmd()])
-    report = run(ScheduledScreenerService(config, tmp_path / "s.json").run())
-    assert "No rows returned" in report
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({"India EMA": ["OLD"]}))
+    service = ScheduledScreenerService(config, path)
+    # A screen with zero matches is not a failure: a quiet run stays silent
+    # and the baseline is kept.
+    assert run(service.run(quiet=True)) is None
+    assert json.loads(path.read_text()) == {"India EMA": ["OLD"]}
+    report = run(service.run())
+    assert "Failed" not in report
+    full = run(
+        ScheduledScreenerService(config, tmp_path / "s.json").run(full_list=True)
+    )
+    assert "No rows returned" in full
 
 
 def test_in_process_timeout(tmp_path, monkeypatch) -> None:
@@ -711,4 +717,67 @@ def test_argv_command_still_uses_subprocess(tmp_path, monkeypatch) -> None:
         ]
     )
     report = run(ScheduledScreenerService(config, tmp_path / "s.json").run())
-    assert "Added:</b> ZZZ" in report
+    assert "<b>India EMA - 1 new</b>\nZZZ" in report
+
+
+def test_quiet_run_returns_none_when_nothing_is_new(tmp_path, monkeypatch) -> None:
+    _isolate_local_only(monkeypatch)
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({"India EMA": ["AAA"]}))
+    monkeypatch.setattr(
+        scheduled_module.screener_runner, "run", lambda command: [{"name": "AAA"}]
+    )
+    service = ScheduledScreenerService(_cfg(commands=[_screen_cmd()]), path)
+    assert run(service.run(quiet=True)) is None
+    # A manual run still answers.
+    assert "No new symbols since the last run." in run(service.run())
+
+
+def test_quiet_run_still_reports_failures(tmp_path, monkeypatch) -> None:
+    _isolate_local_only(monkeypatch)
+
+    def fail(command):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(scheduled_module.screener_runner, "run", fail)
+    service = ScheduledScreenerService(
+        _cfg(commands=[_screen_cmd()]), tmp_path / "s.json"
+    )
+    report = run(service.run(quiet=True))
+    assert report is not None
+    assert report.startswith("<b>Screener - ")
+    assert report.endswith("Failed: India EMA (error)")
+
+
+def test_send_screener_report_quiet_sends_nothing(tmp_path, monkeypatch) -> None:
+    _isolate_local_only(monkeypatch)
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({"India EMA": ["AAA"]}))
+    monkeypatch.setattr(
+        scheduled_module.screener_runner, "run", lambda command: [{"name": "AAA"}]
+    )
+    service = ScheduledScreenerService(_cfg(commands=[_screen_cmd()]), path)
+    ctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+    run(send_screener_report(ctx, service, chat_ids=[1], quiet=True))
+    ctx.bot.send_message.assert_not_awaited()
+
+
+def test_digest_layout_lists_only_screens_with_new_symbols(
+    tmp_path, monkeypatch
+) -> None:
+    _isolate_local_only(monkeypatch)
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({"India EMA": ["AAA"], "US EMA": ["NVDA"]}))
+
+    def fake_run(command):
+        if command.market == "india":
+            return [{"name": "AAA"}, {"name": "BBB"}, {"name": "CCC"}]
+        return [{"name": "NVDA"}]
+
+    monkeypatch.setattr(scheduled_module.screener_runner, "run", fake_run)
+    config = _cfg(commands=[_screen_cmd(), _screen_cmd(label="US EMA", market="us")])
+    report = run(ScheduledScreenerService(config, path).run(quiet=True))
+    assert report is not None
+    header, *body = report.split("\n")
+    assert header.startswith("<b>Screener - ") and header.endswith("</b>")
+    assert body == ["", "<b>India EMA - 2 new</b>", "BBB, CCC"]

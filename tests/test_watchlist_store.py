@@ -181,7 +181,7 @@ def test_turso_save_error_is_swallowed(tmp_path, monkeypatch, caplog) -> None:
     assert any("could not save watchlist" in r.getMessage() for r in caplog.records)
 
 
-def test_connect_delegates_to_portfolio_store(monkeypatch) -> None:
+def test_connect_delegates_to_turso(monkeypatch) -> None:
     sentinel = object()
-    monkeypatch.setattr(watchlist_store.portfolio_store, "connect", lambda: sentinel)
+    monkeypatch.setattr(watchlist_store.turso, "connect", lambda: sentinel)
     assert watchlist_store.connect() is sentinel
