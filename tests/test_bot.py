@@ -17,22 +17,19 @@ from screener_bot.bot import (
     HELP_TEXT,
     _alerts_status,
     _authorized,
+    _open_markets,
     _guard,
-    _holdings_keyboard,
     _job_status_report,
-    _regime_banner,
     _register_commands,
     _schedule_alert_jobs,
-    _schedule_portfolio_refresh_jobs,
-    _schedule_portfolio_jobs,
     _schedule_screener_jobs,
     _scheduled_screener_callback,
     _scheduled_status,
     build_application,
 )
-from screener_bot.config import BotConfig, EnvSettings, PortfolioItem
+from screener_bot.config import BotConfig, EnvSettings
 from screener_bot.scheduled_screener import ScheduledScreenerService
-from screener_bot.technical import DetailStatus, RuleStatus, TechnicalStatus
+from screener_bot.technical import DetailStatus
 from screener_bot.watchdog import JobWatchdog
 
 
@@ -42,10 +39,6 @@ from screener_bot.watchdog import JobWatchdog
 def _config(**overrides) -> BotConfig:
     base = {
         "telegram": {"allowed_chat_ids": [1]},
-        "portfolio": [
-            {"symbol": "NSE:RELIANCE", "market": "india", "ruleset": "x"},
-            {"symbol": "AAPL", "market": "us", "ruleset": "x"},
-        ],
         "rulesets": {"x": {}},
     }
     base.update(overrides)
@@ -61,11 +54,6 @@ class StubTechnical:
         self._bars = bars
         self._raises = raises
 
-    def check_portfolio(self):
-        if self._raises:
-            raise RuntimeError("boom")
-        return self._statuses
-
     def detail(self, symbol, market=None):
         if self._raises:
             raise RuntimeError("boom")
@@ -75,19 +63,16 @@ class StubTechnical:
         return self._bars
 
 
-class StubOwnership:
-    def check_portfolio(self, items):
-        return {}
-
-
 class StubScreener:
     def __init__(self, *, report="<b>Screener</b>", raises=False):
         self.report = report
         self.raises = raises
         self.calls: list[tuple] = []
+        self.quiet_calls: list[bool] = []
 
-    async def run(self, query=None, full_list=False):
+    async def run(self, query=None, full_list=False, quiet=False):
         self.calls.append((query, full_list))
+        self.quiet_calls.append(quiet)
         if self.raises:
             raise RuntimeError("boom")
         return self.report
@@ -97,21 +82,15 @@ class StubScreener:
 
 
 class StubAlert:
-    def __init__(self, *, report=None, watch_report=None, raises=False):
-        self.report = report
+    def __init__(self, *, watch_report=None, raises=False):
         self.watch_report = watch_report
         self.raises = raises
         self.last_changed: list[tuple[str, str]] = []
         self.watchlist_calls: list = []
 
-    def evaluate(self):
-        if self.raises:
-            raise RuntimeError("boom")
-        self.last_changed = [("AAPL", "us")] if self.report else []
-        return self.report
-
-    def evaluate_watchlist(self, items):
+    def evaluate_watchlist(self, items, open_markets=None):
         self.watchlist_calls.append(list(items))
+        self.open_markets = open_markets
         if self.raises:
             raise RuntimeError("boom")
         self.last_changed = [("TSLA", "us")] if self.watch_report else []
@@ -152,69 +131,6 @@ class StubWatchlist:
         return changed
 
 
-class StubPaper:
-    def __init__(self, *, buy=None, raised=None, open_positions=None):
-        self.buy = buy or {
-            "ok": True,
-            "portfolio": "us-paper",
-            "price": 190.0,
-        }
-        self.raised = raised or {"ok": True, "old_stop": 180.0, "new_stop": 190.0}
-        self.open_positions = set(open_positions or [])
-        self.buy_calls: list[tuple[str, str]] = []
-        self.raise_calls: list[tuple[str, str]] = []
-
-    def configure_regime_gate(self, provider, *, enabled, blocked_regimes):
-        return None
-
-    def open_symbols(self):
-        return self.open_positions
-
-    def place_entry_order(self, symbol, market):
-        self.buy_calls.append((symbol, market))
-        return self.buy
-
-    def raise_stop(self, symbol, market):
-        self.raise_calls.append((symbol, market))
-        return self.raised
-
-    def get_all_portfolios_status(self):
-        return [
-            {
-                "portfolio": {"name": "us-paper", "market": "us"},
-                "total_return_pct": 12.0,
-            }
-        ]
-
-    def compute_metrics(self, name):
-        return {
-            "trade_count": 1,
-            "winning_trades": 1,
-            "losing_trades": 0,
-            "hit_rate": 100.0,
-            "total_pnl": 1200.0,
-            "avg_return_pct": 12.0,
-            "best_trade": 12.0,
-            "worst_trade": 12.0,
-            "profit_factor": float("inf"),
-            "avg_days_held": 4.0,
-        }
-
-    def equity_curve(self, name):
-        return [("2025-01-01", 10_000.0), ("2025-01-05", 11_200.0)]
-
-
-class StubRepo:
-    def __init__(self, rows=None, raises=False):
-        self.rows = rows or [{"symbol": "MSFT", "market": "us", "ruleset": "x"}]
-        self.raises = raises
-
-    def list(self):
-        if self.raises:
-            raise RuntimeError("boom")
-        return self.rows
-
-
 def _settings(token="123:ABC") -> EnvSettings:
     return EnvSettings(telegram_bot_token=token)
 
@@ -246,46 +162,29 @@ class StubInsights:
         return symbol, self.event
 
 
-class StubMarketData:
-    def __init__(self, summaries=None, raises=False):
-        self.summaries = summaries or {}
-        self.raises = raises
-
-    def regime(self, market):
-        return None
-
-    def regime_summary(self, market):
-        if self.raises:
-            raise RuntimeError("boom")
-        return self.summaries.get(market)
-
-
 def _build(
     *,
     config=None,
     technical=None,
-    ownership=None,
     screener=None,
     alert=None,
     insights=None,
     watchlist=None,
-    paper=None,
-    market_data=None,
-    repo=None,
 ):
     return build_application(
         _settings(),
         config or _config(),
         technical or StubTechnical(),
-        ownership or StubOwnership(),
         screener or StubScreener(),
         alert or StubAlert(),
-        repo or StubRepo(),
-        paper_engine=paper or StubPaper(),
         insights_service=insights or StubInsights(),
         watchlist_store=watchlist or StubWatchlist(),
-        paper_market_data=market_data,
     )
+
+
+@pytest.fixture(autouse=True)
+def _market_open(monkeypatch) -> None:
+    monkeypatch.setattr(botmod, "_open_markets", lambda now: {"india", "us"})
 
 
 # --- fakes for telegram Update / Context -----------------------------------
@@ -379,68 +278,19 @@ def test_guard_passes_when_authorized() -> None:
     assert run(_guard(_config(), make_update(chat_id=1))) is True
 
 
-def test_holdings_keyboard_groups_into_rows_of_three() -> None:
-    config = _config(
-        portfolio=[
-            {"symbol": f"S{i}", "market": "us", "ruleset": "x"} for i in range(5)
-        ]
-    )
-    rows = _holdings_keyboard(config).inline_keyboard
-    assert len(rows) == 2
-    assert len(rows[0]) == 3 and len(rows[1]) == 2
-    assert rows[0][0].callback_data.startswith("d|us|S0")
-
-
 def test_build_application_requires_token() -> None:
     with pytest.raises(RuntimeError):
         build_application(SimpleNamespace(telegram_bot_token=""), _config())
 
 
-def test_bot_never_reaches_into_paper_store() -> None:
-    source = (botmod.__file__ and open(botmod.__file__, encoding="utf-8").read()) or ""
-    assert "paper_engine._store" not in source
-
-
 def test_build_application_constructs_default_services(monkeypatch) -> None:
     monkeypatch.setattr(botmod, "TechnicalService", lambda config: StubTechnical())
-    monkeypatch.setattr(botmod, "OwnershipService", lambda: StubOwnership())
     monkeypatch.setattr(
         botmod, "ScheduledScreenerService", lambda config: StubScreener()
     )
     monkeypatch.setattr(botmod, "AlertService", lambda config, technical: StubAlert())
     app = build_application(_settings(), _config())
     assert handler(app, "start") is not None
-
-
-def test_default_paper_engine_uses_flag_and_runs_migration(monkeypatch) -> None:
-    class FakeExecutionEngine:
-        def __init__(self, config) -> None:
-            self.config = config
-            self.migrated = False
-
-        def migrate_legacy_state(self):
-            self.migrated = True
-            return SimpleNamespace(
-                portfolios=1,
-                positions=2,
-                pending_orders=3,
-                trades=4,
-                already_completed=False,
-            )
-
-    monkeypatch.setattr(botmod, "ExecutionTradePaperEngine", FakeExecutionEngine)
-    config = _config(paper={"engine": "execution_trade"})
-
-    engine = botmod._default_paper_engine(config)
-
-    assert isinstance(engine, FakeExecutionEngine)
-    assert engine.migrated is True
-
-
-def test_default_paper_engine_keeps_legacy_default(monkeypatch) -> None:
-    sentinel = object()
-    monkeypatch.setattr(botmod, "PaperTradingEngine", lambda: sentinel)
-    assert botmod._default_paper_engine(_config()) is sentinel
 
 
 # --- simple command handlers -----------------------------------------------
@@ -473,7 +323,6 @@ def test_status_handler() -> None:
     update = make_update()
     run(handler(app, "status")(update, make_context()))
     text = texts(update.message)[0]
-    assert "Configured holdings: 2" in text
     assert "enabled at 16:00" in text
     assert "every 30m" in text
 
@@ -483,41 +332,6 @@ def test_handler_blocks_unauthorized_chat() -> None:
     update = make_update(chat_id=999)
     run(handler(app, "status")(update, make_context()))
     update.message.reply_text.assert_awaited_once_with("Unauthorized chat.")
-
-
-# --- check_portfolio -------------------------------------------------------
-
-
-def _holding_status(close=100.0):
-    item = PortfolioItem(symbol="AAPL", market="us", ruleset="x")
-    status = TechnicalStatus(item=item, ticker="AAPL", close=close)
-    status.entry = RuleStatus(True)
-    status.exit = RuleStatus(False)
-    return status
-
-
-def test_check_portfolio_sends_report() -> None:
-    app = _build(technical=StubTechnical(statuses=[_holding_status()]))
-    update = make_update()
-    run(handler(app, "check_portfolio")(update, make_context()))
-    sent = texts(update.message)
-    assert sent[0] == "Checking portfolio..."
-    assert len(sent) >= 2
-
-
-def test_check_portfolio_reports_failure() -> None:
-    app = _build(technical=StubTechnical(raises=True))
-    update = make_update()
-    run(handler(app, "check_portfolio")(update, make_context()))
-    assert "Portfolio check failed. See logs." in texts(update.message)
-
-
-def test_check_portfolio_no_message_is_noop() -> None:
-    app = _build()
-    update = SimpleNamespace(
-        effective_chat=SimpleNamespace(id=1), message=None, callback_query=None
-    )
-    run(handler(app, "check_portfolio")(update, make_context()))  # must not raise
 
 
 # --- run / run_all ---------------------------------------------------------
@@ -540,7 +354,9 @@ def test_run_handler_without_args() -> None:
     update = make_update()
     run(handler(app, "run")(update, make_context()))
     assert screener.calls == [(None, False)]
-    assert texts(update.message)[0] == "Running screener changes..."
+    assert texts(update.message)[0] == "Running screeners..."
+    # A manual run always replies, even when nothing changed.
+    assert screener.quiet_calls == [False]
 
 
 def test_run_handler_reports_failure() -> None:
@@ -660,46 +476,16 @@ def test_stock_send_chart_failure_is_swallowed(monkeypatch) -> None:
 # --- alerts ----------------------------------------------------------------
 
 
-def test_alerts_command_unauthorized() -> None:
-    app = _build()
-    update = make_update(chat_id=999)
-    run(handler(app, "alerts")(update, make_context()))
-    update.message.reply_text.assert_awaited_once_with("Unauthorized chat.")
-
-
-def test_alerts_command_reports_changes() -> None:
-    app = _build(alert=StubAlert(report="<b>Alerts</b> changed"))
-    update = make_update()
-    run(handler(app, "alerts")(update, make_context()))
-    sent = texts(update.message)
-    assert sent[0] == "Checking for alerts..."
-    assert any("Alerts" in t for t in sent[1:])
-
-
-def test_alerts_command_no_changes() -> None:
-    app = _build(alert=StubAlert(report=None))
-    update = make_update()
-    run(handler(app, "alerts")(update, make_context()))
-    assert "No changes since last check." in texts(update.message)
-
-
-def test_alerts_command_failure() -> None:
-    app = _build(alert=StubAlert(raises=True))
-    update = make_update()
-    run(handler(app, "alerts")(update, make_context()))
-    assert "Alert check failed. See logs." in texts(update.message)
-
-
-def test_alerts_overlap_guard_skips_concurrent_run(caplog) -> None:
+def test_alerts_overlap_guard_skips_concurrent_run(monkeypatch, caplog) -> None:
     started = threading.Event()
     release = threading.Event()
 
     class SlowAlert(StubAlert):
         def __init__(self):
-            super().__init__(report=None)
+            super().__init__()
             self.calls = 0
 
-        def evaluate(self):
+        def evaluate_watchlist(self, items, open_markets=None):
             self.calls += 1
             started.set()
             release.wait(timeout=5)
@@ -707,22 +493,24 @@ def test_alerts_overlap_guard_skips_concurrent_run(caplog) -> None:
 
     alert = SlowAlert()
     app = _build(alert=alert)
+    fake_jq = FakeJobQueue()
+    app._job_queue = fake_jq
+    monkeypatch.setattr(botmod, "_register_commands", AsyncMock())
+    run(app.post_init(app))
+    alert_job = fake_jq.repeating[0]
 
     async def scenario():
-        first = make_update()
-        task = asyncio.create_task(handler(app, "alerts")(first, make_context()))
+        ctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+        task = asyncio.create_task(alert_job.callback(ctx))
         await asyncio.to_thread(started.wait, 5)  # first run holds the lock
-        second = make_update()
-        await handler(app, "alerts")(second, make_context())
+        await alert_job.callback(ctx)
         release.set()
         await task
-        return second
 
     with caplog.at_level(logging.WARNING):
-        second = run(scenario())
+        run(scenario())
 
     assert alert.calls == 1  # the overlapping run never evaluated
-    assert "Alert check already running." in texts(second.message)
     assert any(
         "previous run still in progress" in record.getMessage()
         for record in caplog.records
@@ -779,16 +567,6 @@ def test_detail_callback_without_message() -> None:
 # --- scheduling: standalone branches ---------------------------------------
 
 
-def test_schedule_portfolio_jobs_without_queue() -> None:
-    _schedule_portfolio_jobs(SimpleNamespace(job_queue=None), _config(), AsyncMock())
-
-
-def test_schedule_portfolio_refresh_jobs_without_queue() -> None:
-    _schedule_portfolio_refresh_jobs(
-        SimpleNamespace(job_queue=None), _config(), AsyncMock()
-    )
-
-
 def test_schedule_alert_jobs_disabled() -> None:
     config = _config(alerts={"enabled": False})
     app = SimpleNamespace(job_queue=FakeJobQueue())
@@ -842,7 +620,7 @@ def test_alerts_status_variants() -> None:
     assert _alerts_status(_config(alerts={"enabled": False})) == "disabled"
     assert (
         _alerts_status(_config(alerts={"enabled": True, "interval_minutes": 45}))
-        == "enabled, every 45m"
+        == "enabled, every 45m in market hours"
     )
 
 
@@ -898,9 +676,8 @@ def test_post_init_schedules_and_invokes_callbacks(monkeypatch, tmp_path) -> Non
     real_screener = ScheduledScreenerService(config, tmp_path / "snap.json")
     app = _build(
         config=config,
-        technical=StubTechnical(statuses=[_holding_status()]),
         screener=real_screener,
-        alert=StubAlert(report="<b>Alert</b>"),
+        alert=StubAlert(watch_report="<b>Alert</b>"),
     )
 
     fake_jq = FakeJobQueue()
@@ -913,9 +690,8 @@ def test_post_init_schedules_and_invokes_callbacks(monkeypatch, tmp_path) -> Non
     daily_names = {job.name for job in fake_jq.daily}
     assert "scheduled-screener-16:00" in daily_names
     assert "scheduled-screener-02:30" in daily_names
-    assert "portfolio-refresh" in daily_names
-    assert "scheduled-portfolio-check" in daily_names
-    assert [job.name for job in fake_jq.repeating] == ["portfolio-alerts"]
+    assert daily_names == {"scheduled-screener-16:00", "scheduled-screener-02:30"}
+    assert [job.name for job in fake_jq.repeating] == ["watchlist-alerts"]
 
     # scheduled screener callback
     screener_job = next(
@@ -928,48 +704,11 @@ def test_post_init_schedules_and_invokes_callbacks(monkeypatch, tmp_path) -> Non
     run(screener_job.callback(sctx))
     sctx.bot.send_message.assert_awaited()
 
-    # scheduled Turso portfolio refresh
-    refresh_job = next(j for j in fake_jq.daily if j.name == "portfolio-refresh")
-    rctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
-    run(refresh_job.callback(rctx))
-    assert [item.symbol for item in config.portfolio] == ["MSFT"]
-    rctx.bot.send_message.assert_not_awaited()
-
-    # scheduled portfolio check
-    portfolio_job = next(
-        j for j in fake_jq.daily if j.name == "scheduled-portfolio-check"
-    )
-    pctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
-    run(portfolio_job.callback(pctx))
-    pctx.bot.send_message.assert_awaited()
-
     # scheduled alert check
     alert_job = fake_jq.repeating[0]
     actx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
     run(alert_job.callback(actx))
     actx.bot.send_message.assert_awaited()
-
-
-def test_scheduled_portfolio_check_handles_failure(monkeypatch, tmp_path) -> None:
-    config = _config(
-        scheduled_screener={
-            "enabled": True,
-            "times": ["16:00"],
-            "commands": [{"label": "t", "command": ["true"]}],
-        }
-    )
-    app = _build(config=config, technical=StubTechnical(raises=True))
-    fake_jq = FakeJobQueue()
-    app._job_queue = fake_jq
-    monkeypatch.setattr(botmod, "_register_commands", AsyncMock())
-    run(app.post_init(app))
-
-    portfolio_job = next(
-        j for j in fake_jq.daily if j.name == "scheduled-portfolio-check"
-    )
-    pctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
-    run(portfolio_job.callback(pctx))  # swallows failure
-    pctx.bot.send_message.assert_not_awaited()
 
 
 def test_scheduled_alert_check_handles_failure(monkeypatch) -> None:
@@ -1047,13 +786,13 @@ def test_scheduled_alert_failure_notifies_admin(monkeypatch) -> None:
     actx.bot.send_message.assert_awaited_once()
     kwargs = actx.bot.send_message.await_args.kwargs
     assert kwargs["chat_id"] == 777
-    assert "portfolio-alerts" in kwargs["text"]
+    assert kwargs["text"].startswith("Job watchlist-alerts failed: RuntimeError")
     assert "RuntimeError" in kwargs["text"]
 
 
 def test_scheduled_alert_check_with_no_report(monkeypatch) -> None:
-    # evaluate() returning None -> early return, no message sent
-    app = _build(alert=StubAlert(report=None))
+    # evaluate_watchlist() returning None -> early return, no message sent
+    app = _build(alert=StubAlert(watch_report=None))
     fake_jq = FakeJobQueue()
     app._job_queue = fake_jq
     monkeypatch.setattr(botmod, "_register_commands", AsyncMock())
@@ -1195,7 +934,7 @@ def test_seasonality_sends_report() -> None:
     sent = texts(update.message)
     assert sent[0] == "Computing seasonality for AAPL..."
     body = "\n".join(sent[1:])
-    assert "Seasonality — AAPL" in body
+    assert "Seasonality - AAPL" in body
     assert "Jan" in body
 
 
@@ -1405,22 +1144,6 @@ def test_watchlist_commands_are_registered() -> None:
         assert handler(app, command) is not None
 
 
-def test_paper_metrics_command_formats_benchmark_line(monkeypatch) -> None:
-    class Fetcher:
-        def fetch(self, tickers, start, end):
-            index = pd.date_range("2025-01-01", periods=2)
-            return {tickers[0]: pd.DataFrame({"close": [100.0, 110.0]}, index=index)}
-
-    technical = StubTechnical()
-    technical.price_fetcher = Fetcher()
-    monkeypatch.setattr(botmod, "render_equity_curve", lambda curves: None)
-    app = _build(technical=technical, paper=StubPaper())
-    update = make_update()
-    run(handler(app, "paper_metrics")(update, make_context(args=["us-paper"])))
-    body = "\n".join(texts(update.message))
-    assert "Portfolio vs S&amp;P 500: +12.00% vs +10.00%" in body
-
-
 def test_watch_adds_and_infers_market() -> None:
     wl = StubWatchlist()
     app = _build(watchlist=wl)
@@ -1536,28 +1259,6 @@ def test_watchlist_reports_store_failure() -> None:
 # --- alert inline keyboards --------------------------------------------------
 
 
-def test_alerts_command_attaches_action_keyboard() -> None:
-    app = _build(alert=StubAlert(report="<b>Alerts</b> changed"))
-    update = make_update()
-    run(handler(app, "alerts")(update, make_context()))
-    markups = [
-        call.kwargs.get("reply_markup")
-        for call in update.message.reply_text.await_args_list
-    ]
-    assert any(markup is not None for markup in markups)
-
-
-def test_alerts_command_includes_watchlist_alerts() -> None:
-    alert = StubAlert(report=None, watch_report="<b>Watchlist</b> up")
-    wl = StubWatchlist(entries=[{"symbol": "TSLA", "market": "us"}])
-    app = _build(alert=alert, watchlist=wl)
-    update = make_update()
-    run(handler(app, "alerts")(update, make_context()))
-    sent = texts(update.message)
-    assert any("Watchlist" in t for t in sent)
-    assert alert.watchlist_calls  # evaluate_watchlist was invoked
-
-
 def test_alert_keyboard_caps_and_pairs_chart_detail() -> None:
     changed = [(f"S{i}", "us") for i in range(10)]
     rows = botmod._alert_keyboard(changed).inline_keyboard
@@ -1571,15 +1272,6 @@ def test_alert_keyboard_empty_is_none() -> None:
     assert botmod._alert_keyboard([]) is None
 
 
-def test_alert_keyboard_adds_raise_stop_only_for_open_position() -> None:
-    rows = botmod._alert_keyboard(
-        [("AAPL", "us"), ("TSLA", "us")], {("AAPL", "us")}
-    ).inline_keyboard
-    assert len(rows[0]) == 3
-    assert rows[0][2].callback_data == "rs|us|AAPL"
-    assert len(rows[1]) == 2
-
-
 # --- screener delta keyboard -------------------------------------------------
 
 
@@ -1589,7 +1281,7 @@ def test_screener_keyboard_caps_and_labels() -> None:
     assert len(rows) == botmod._SCREENER_BUTTON_LIMIT
     assert rows[0][0].callback_data.startswith("w|us|SYM0")
     assert rows[0][1].callback_data.startswith("cv|us|SYM0")
-    assert rows[0][2].callback_data.startswith("pb|us|SYM0")
+    assert [button.text for button in rows[0]] == ["Watch SYM0", "Conviction SYM0"]
 
 
 def test_screener_keyboard_none_when_empty() -> None:
@@ -1655,53 +1347,6 @@ def test_callback_watch_infers_market_when_blank() -> None:
     assert wl.add_calls == [("NSE:TCS", "india")]
 
 
-def test_callback_paper_buy_success() -> None:
-    paper = StubPaper()
-    app = _build(paper=paper)
-    update = make_update(callback_data="pb|us|AAPL")
-    run(callback_handler(app)(update, make_context()))
-    assert paper.buy_calls == [("AAPL", "us")]
-    assert any(
-        "Paper buy queued" in text for text in texts(update.callback_query.message)
-    )
-
-
-def test_callback_raise_stop_success_and_no_position() -> None:
-    paper = StubPaper()
-    app = _build(paper=paper)
-    update = make_update(callback_data="rs|us|AAPL")
-    run(callback_handler(app)(update, make_context()))
-    assert paper.raise_calls == [("AAPL", "us")]
-    assert any(
-        "180.00 → 190.00" in text for text in texts(update.callback_query.message)
-    )
-
-    paper = StubPaper(raised={"ok": False, "reason": "No open paper position."})
-    app = _build(paper=paper)
-    update = make_update(callback_data="rs|us|AAPL")
-    run(callback_handler(app)(update, make_context()))
-    assert any(
-        "No open paper position" in text
-        for text in texts(update.callback_query.message)
-    )
-
-
-def test_callback_paper_actions_auth_reject_and_malformed() -> None:
-    paper = StubPaper()
-    app = _build(paper=paper)
-    update = make_update(chat_id=999, callback_data="pb|us|AAPL")
-    run(callback_handler(app)(update, make_context()))
-    update.callback_query.answer.assert_awaited_once_with(
-        "Unauthorized chat.", show_alert=True
-    )
-    assert paper.buy_calls == []
-
-    update = make_update(callback_data="rs|us")
-    run(callback_handler(app)(update, make_context()))
-    update.callback_query.answer.assert_awaited()
-    assert paper.raise_calls == []
-
-
 def test_callback_malformed_two_parts_ignored() -> None:
     app = _build()
     update = make_update(callback_data="c|us")
@@ -1749,25 +1394,25 @@ def test_job_status_report_states() -> None:
     assert _job_status_report(watchdog) == "no scheduled jobs registered"
 
     watchdog.register_interval("alerts", 3600)
-    watchdog.register_cron("portfolio", ["06:00"])
+    watchdog.register_cron("screener", ["16:00"])
     report = _job_status_report(watchdog)
-    assert "• alerts (every 60m): never ran" in report
-    assert "• portfolio (daily at 06:00): never ran" in report
+    assert "- alerts (every 60m): never ran" in report
+    assert "- screener (daily at 16:00): never ran" in report
 
     watchdog.record("alerts", ok=True)
-    watchdog.record("portfolio", ok=False)
+    watchdog.record("screener", ok=False)
     report = _job_status_report(watchdog)
-    assert "✅ alerts (every 60m): last run 2026-07-10 12:00, ok" in report
-    assert "❌ portfolio (daily at 06:00): last run 2026-07-10 12:00, failed" in report
-    assert "overdue" not in report
+    assert "- alerts (every 60m): last run 2026-07-10 12:00, ok" in report
+    assert "- screener (daily at 16:00): last run 2026-07-10 12:00, FAILED" in report
+    assert "OVERDUE" not in report
 
     state["now"] += timedelta(hours=2)  # > 1.5x the 60m alert interval
     report = _job_status_report(watchdog)
-    assert "✅ alerts (every 60m): last run 2026-07-10 12:00, ok ⚠️ overdue" in report
+    assert "- alerts (every 60m): last run 2026-07-10 12:00, ok, OVERDUE" in report
 
 
 def test_status_handler_shows_job_health(monkeypatch) -> None:
-    app = _build(technical=StubTechnical(statuses=[_holding_status()]))
+    app = _build(alert=StubAlert())
     fake_jq = FakeJobQueue()
     app._job_queue = fake_jq
     monkeypatch.setattr(botmod, "_register_commands", AsyncMock())
@@ -1778,19 +1423,17 @@ def test_status_handler_shows_job_health(monkeypatch) -> None:
     run(handler(app, "status")(update, make_context()))
     text = texts(update.message)[0]
     assert "Jobs:" in text
-    assert "• scheduled-portfolio-check (daily at 06:00): never ran" in text
-    assert "• portfolio-alerts (every 60m): never ran" in text
+    assert "- watchlist-alerts (every 60m): never ran" in text
 
-    # After a successful portfolio run the job shows up as ok.
-    portfolio_job = next(
-        j for j in fake_jq.daily if j.name == "scheduled-portfolio-check"
-    )
-    pctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
-    run(portfolio_job.callback(pctx))
+    # After a successful alert run the job shows up as ok.
+    alert_job = fake_jq.repeating[0]
+    actx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+    run(alert_job.callback(actx))
     update = make_update()
     run(handler(app, "status")(update, make_context()))
     text = texts(update.message)[0]
-    assert "✅ scheduled-portfolio-check (daily at 06:00): last run" in text
+    assert "- watchlist-alerts (every 60m): last run" in text
+    assert "ok" in text
 
 
 def test_status_handler_shows_failed_job(monkeypatch) -> None:
@@ -1806,8 +1449,8 @@ def test_status_handler_shows_failed_job(monkeypatch) -> None:
     update = make_update()
     run(handler(app, "status")(update, make_context()))
     text = texts(update.message)[0]
-    assert "❌ portfolio-alerts (every 60m): last run" in text
-    assert "failed" in text
+    assert "- watchlist-alerts (every 60m): last run" in text
+    assert "FAILED" in text
 
 
 def test_status_without_scheduling_reports_no_jobs() -> None:
@@ -1854,73 +1497,135 @@ def test_scheduled_screener_records_watchdog_outcome(monkeypatch, tmp_path) -> N
     update = make_update()
     run(handler(app, "status")(update, make_context()))
     text = texts(update.message)[0]
-    assert "✅ scheduled-screener-16:00 (daily at 16:00): last run" in text
+    assert "- scheduled-screener-16:00 (daily at 16:00): last run" in text
+    assert ", ok" in text
 
 
-# --- regime banner on the daily portfolio report ------------------------------
+# --- market hours gate for watchlist alerts ----------------------------------
 
 
-def test_regime_banner_formats_markets() -> None:
-    market_data = StubMarketData({"india": "Bull (high vol)", "us": "Pullback"})
-    banner = _regime_banner(market_data, {"india", "us"})
-    assert banner == "🌊 NIFTY: Bull (high vol) | S&amp;P 500: Pullback"
+def _utc(year, month, day, hour, minute):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    return datetime(year, month, day, hour, minute, tzinfo=ZoneInfo("UTC"))
 
 
-def test_regime_banner_filters_to_requested_markets() -> None:
-    market_data = StubMarketData({"india": "Bull", "us": "Bear"})
-    assert _regime_banner(market_data, {"india"}) == "🌊 NIFTY: Bull"
+def test_open_markets_india_session() -> None:
+    # Tue 27 Oct 2026: 09:15 IST is 03:45 UTC, 15:30 IST is 10:00 UTC.
+    assert _open_markets(_utc(2026, 10, 27, 3, 45)) == {"india"}
+    assert _open_markets(_utc(2026, 10, 27, 10, 0)) == {"india"}
+    assert _open_markets(_utc(2026, 10, 27, 3, 44)) == set()
 
 
-def test_regime_banner_absent_without_data() -> None:
-    assert _regime_banner(None, {"india", "us"}) is None
-    assert _regime_banner(StubMarketData(), {"india", "us"}) is None
-    assert _regime_banner(StubMarketData(raises=True), {"india", "us"}) is None
+def test_open_markets_us_session() -> None:
+    # Tue 27 Oct 2026 is EDT (UTC-4): 09:30 ET is 13:30 UTC, 16:00 ET is 20:00 UTC.
+    assert _open_markets(_utc(2026, 10, 27, 13, 30)) == {"us"}
+    assert _open_markets(_utc(2026, 10, 27, 20, 0)) == {"us"}
+    assert _open_markets(_utc(2026, 10, 27, 20, 1)) == set()
+    # Between the sessions both markets are shut.
+    assert _open_markets(_utc(2026, 10, 27, 12, 0)) == set()
 
 
-def test_scheduled_report_starts_with_regime_banner(monkeypatch) -> None:
-    app = _build(
-        technical=StubTechnical(statuses=[_holding_status()]),
-        market_data=StubMarketData({"india": "Bull", "us": "Pullback"}),
-    )
+def test_open_markets_us_session_tracks_daylight_saving() -> None:
+    # Tue 10 Nov 2026 is EST (UTC-5): 09:30 ET is 14:30 UTC.
+    assert _open_markets(_utc(2026, 11, 10, 14, 29)) == set()
+    assert _open_markets(_utc(2026, 11, 10, 14, 30)) == {"us"}
+
+
+def test_open_markets_weekend_is_closed() -> None:
+    # Sat 31 Oct 2026 at times inside both weekday sessions.
+    assert _open_markets(_utc(2026, 10, 31, 6, 0)) == set()
+    assert _open_markets(_utc(2026, 10, 31, 15, 0)) == set()
+    # Fri 30 Oct 2026 20:00 UTC is Sat 01:30 IST but still Fri 16:00 ET.
+    assert _open_markets(_utc(2026, 10, 30, 20, 0)) == {"us"}
+
+
+def test_alert_check_passes_only_open_markets(monkeypatch) -> None:
+    monkeypatch.setattr(botmod, "_open_markets", lambda now: {"india"})
+    alert = StubAlert()
+    app = _build(alert=alert)
     fake_jq = FakeJobQueue()
     app._job_queue = fake_jq
     monkeypatch.setattr(botmod, "_register_commands", AsyncMock())
     run(app.post_init(app))
-    portfolio_job = next(
-        j for j in fake_jq.daily if j.name == "scheduled-portfolio-check"
-    )
-    pctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
-    run(portfolio_job.callback(pctx))
-    text = pctx.bot.send_message.await_args_list[0].kwargs["text"]
-    assert text.startswith("🌊 NIFTY: Bull | S&amp;P 500: Pullback\n")
-    assert "Portfolio Check" in text
+
+    actx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+    run(fake_jq.repeating[0].callback(actx))
+
+    assert alert.open_markets == {"india"}
 
 
-def test_scheduled_report_sends_without_banner_when_unavailable(monkeypatch) -> None:
-    app = _build(
-        technical=StubTechnical(statuses=[_holding_status()]),
-        market_data=StubMarketData(raises=True),
-    )
+def test_alert_check_skips_outside_market_hours(monkeypatch) -> None:
+    monkeypatch.setattr(botmod, "_open_markets", lambda now: set())
+    alert = StubAlert(watch_report="<b>Alert</b>")
+    watchlist = StubWatchlist(entries=[{"symbol": "TSLA", "market": "us"}])
+    app = _build(alert=alert, watchlist=watchlist)
     fake_jq = FakeJobQueue()
     app._job_queue = fake_jq
     monkeypatch.setattr(botmod, "_register_commands", AsyncMock())
     run(app.post_init(app))
-    portfolio_job = next(
-        j for j in fake_jq.daily if j.name == "scheduled-portfolio-check"
-    )
-    pctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
-    run(portfolio_job.callback(pctx))
-    text = pctx.bot.send_message.await_args_list[0].kwargs["text"]
-    assert not text.startswith("🌊")
-    assert "Portfolio Check" in text
 
+    actx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+    run(fake_jq.repeating[0].callback(actx))
 
-def test_manual_check_portfolio_has_no_banner() -> None:
-    app = _build(
-        technical=StubTechnical(statuses=[_holding_status()]),
-        market_data=StubMarketData({"india": "Bull", "us": "Pullback"}),
-    )
+    assert alert.watchlist_calls == []
+    actx.bot.send_message.assert_not_awaited()
+    # A skipped run still counts as healthy, so /status never flags it overdue.
     update = make_update()
-    run(handler(app, "check_portfolio")(update, make_context()))
-    report = texts(update.message)[1]
-    assert not report.startswith("🌊")
+    run(handler(app, "status")(update, make_context()))
+    assert "- watchlist-alerts (every 60m): last run" in texts(update.message)[0]
+
+
+def test_alert_check_sends_watchlist_report_with_buttons(monkeypatch) -> None:
+    alert = StubAlert(
+        watch_report="<b>Watchlist</b>\n<pre>TSLA  $1.00  entry signal</pre>"
+    )
+    watchlist = StubWatchlist(entries=[{"symbol": "TSLA", "market": "us"}])
+    app = _build(alert=alert, watchlist=watchlist)
+    fake_jq = FakeJobQueue()
+    app._job_queue = fake_jq
+    monkeypatch.setattr(botmod, "_register_commands", AsyncMock())
+    run(app.post_init(app))
+
+    actx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+    run(fake_jq.repeating[0].callback(actx))
+
+    assert [item.symbol for item in alert.watchlist_calls[0]] == ["TSLA"]
+    kwargs = actx.bot.send_message.await_args.kwargs
+    assert kwargs["chat_id"] == 1
+    assert "entry signal" in kwargs["text"]
+    buttons = kwargs["reply_markup"].inline_keyboard[0]
+    assert [button.text for button in buttons] == ["Chart TSLA", "Detail TSLA"]
+
+
+def test_scheduled_screener_runs_quiet(monkeypatch) -> None:
+    screener = ScheduledScreenerService(_config())
+    calls: list[dict] = []
+
+    async def fake_send(context, service, chat_ids=None, **kwargs):
+        calls.append(kwargs)
+
+    monkeypatch.setattr(botmod, "send_screener_report", fake_send)
+    ctx = SimpleNamespace(
+        bot=SimpleNamespace(send_message=AsyncMock()),
+        job=SimpleNamespace(data=screener, name="scheduled-screener-16:00"),
+    )
+    run(_scheduled_screener_callback(ctx))
+    assert calls[0]["quiet"] is True
+
+
+def test_removed_commands_are_not_registered() -> None:
+    app = _build()
+    names = {
+        command
+        for group in app.handlers.values()
+        for h in group
+        for command in getattr(h, "commands", ())
+    }
+    removed = {"check_portfolio", "add", "remove", "setstop", "alerts"}
+    assert not names & removed
+    assert not any(name.startswith("paper") for name in names)
+    menu = {command.command for command in BOT_COMMANDS}
+    assert not menu & removed
+    assert "paper" not in HELP_TEXT and "portfolio" not in HELP_TEXT

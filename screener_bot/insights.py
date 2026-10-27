@@ -29,7 +29,7 @@ _UVOL_DAYS = 370
 
 
 def _flag(market: str) -> str:
-    return "🇮🇳" if market == "india" else "🇺🇸"
+    return "India" if market == "india" else "US"
 
 
 def _currency(market: str) -> str:
@@ -40,8 +40,8 @@ class InsightsService:
     """Runs the screener analysis modules against the shared price cache.
 
     Constructed with the bot's :class:`~screener_bot.technical.TechnicalService`
-    so on-demand lookups reuse the same ``CachedPriceFetcher`` as the portfolio
-    check and ``/stock``. The price fetcher is resolved lazily so a stub
+    so on-demand lookups reuse the same ``CachedPriceFetcher`` as the watchlist
+    alerts and ``/stock``. The price fetcher is resolved lazily so a stub
     technical service (as used in tests) need not expose one until a method
     actually fetches.
     """
@@ -98,7 +98,7 @@ class InsightsService:
 
 def format_conviction_card(card: ConvictionCard) -> str:
     lines = [
-        f"<b>🎯 {escape(card.symbol)} conviction</b> {_flag(card.market)} "
+        f"<b>{escape(card.symbol)} conviction</b> {_flag(card.market)} "
         f"<i>as of {card.as_of.isoformat()}</i>"
     ]
     available = sum(1 for p in card.pillars if p.status == "ok")
@@ -114,7 +114,7 @@ def format_conviction_card(card: ConvictionCard) -> str:
         weight = PILLAR_WEIGHTS.get(pillar.name, 0.0)
         name = f"<b>{escape(pillar.name)}</b> <i>w{weight:.2f}</i>"
         if pillar.status == "ok" and pillar.score is not None:
-            evidence = escape(pillar.evidence) if pillar.evidence else "—"
+            evidence = escape(pillar.evidence) if pillar.evidence else "-"
             lines.append(f"{name}  <b>{pillar.score:.0f}</b>  {evidence}")
         else:
             lines.append(f"{name}  <i>skipped: {escape(pillar.reason or '')}</i>")
@@ -127,7 +127,7 @@ def _pct(value: float) -> str:
 
 def format_seasonality(ticker: str, market: str, report: SeasonalityReport) -> str:
     lines = [
-        f"<b>📅 Seasonality — {escape(ticker)}</b> {_flag(market)}",
+        f"<b>Seasonality - {escape(ticker)}</b> {_flag(market)}",
         f"<i>{report.start} → {report.end}</i>",
     ]
     header = f"{'Mon':<4}{'N':>4}{'Win%':>8}{'Avg':>9}"
@@ -151,7 +151,7 @@ def format_seasonality(ticker: str, market: str, report: SeasonalityReport) -> s
 
 
 def format_unusual_volume(ticker: str, market: str, event: Event | None) -> str:
-    head = f"<b>🔊 {escape(ticker)} unusual volume</b> {_flag(market)}"
+    head = f"<b>{escape(ticker)} unusual volume</b> {_flag(market)}"
     if event is None:
         return head + "\n<i>No volume reading available (insufficient history).</i>"
 
@@ -197,7 +197,7 @@ def format_position_size(
     pct_of_capital = position_value / capital * 100.0 if capital else 0.0
 
     lines = [
-        f"<b>📐 Position size — {escape(symbol)}</b> {_flag(market)}",
+        f"<b>Position size - {escape(symbol)}</b> {_flag(market)}",
         f"<b>Price:</b> {cur}{price:,.2f}  ·  <b>Stop:</b> {cur}{stop:,.2f}",
         f"<b>Risk/share:</b> {cur}{risk_per_share:,.2f}  "
         f"<i>(risk {risk_pct:g}% = {cur}{budget:,.2f})</i>",

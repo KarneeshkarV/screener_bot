@@ -74,7 +74,7 @@ class _Entry:
 class CachedPriceFetcher:
     """Wrap a price fetcher with a per-ticker TTL cache.
 
-    The portfolio check, on-demand ``/stock`` lookups, and the hourly alert
+    The watchlist report, on-demand ``/stock`` lookups, and the hourly alert
     engine all request the same tickers over the same trailing date range
     within a short window. Caching avoids hammering the upstream data source
     (and the event loop) with redundant fetches.

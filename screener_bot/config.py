@@ -1,18 +1,18 @@
 from __future__ import annotations
 
-from typing import Any, Literal, TypeVar
-
 from pathlib import Path
+from typing import Any, Literal, TypeVar
 
 import yaml
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from . import portfolio_store
-
 
 Market = Literal["india", "us"]
+
+# Ruleset that watchlist symbols are evaluated with; matches DEFAULT_RULESETS.
+DEFAULT_RULESET = "swing_momentum"
 
 # In-process screen kinds run directly against the ``screener`` library instead
 # of shelling out to the CLI. ``None`` keeps the legacy subprocess+CSV path.
@@ -25,12 +25,10 @@ class TelegramConfig(BaseModel):
     admin_chat_id: int | None = None
 
 
-class PortfolioItem(BaseModel):
+class WatchItem(BaseModel):
     symbol: str
     market: Market
-    avg_price: float | None = None
-    stop_loss: float | None = None
-    ruleset: str
+    ruleset: str = DEFAULT_RULESET
 
     @field_validator("symbol", "ruleset")
     @classmethod
@@ -143,8 +141,6 @@ class ScheduledScreenerConfig(BaseModel):
 class AlertsConfig(BaseModel):
     enabled: bool = True
     interval_minutes: int = 60
-    near_high_pct: float = 15.0
-    near_stop_pct: float = 3.0
     volume_spike_multiple: float = 2.0
     volume_z_threshold: float = 2.0
     chat_ids: list[int] = Field(default_factory=list)
@@ -156,57 +152,12 @@ class AlertsConfig(BaseModel):
             raise ValueError("must be positive")
         return value
 
-    @field_validator("near_high_pct", "near_stop_pct")
-    @classmethod
-    def valid_near_pct(cls, value: float) -> float:
-        if not 0 < value < 100:
-            raise ValueError("must be between 0 and 100")
-        return value
-
     @field_validator("volume_spike_multiple", "volume_z_threshold")
     @classmethod
     def positive_multiple(cls, value: float) -> float:
         if value <= 0:
             raise ValueError("must be positive")
         return value
-
-
-class PaperPortfolioConfig(BaseModel):
-    """Configuration for a single named paper portfolio."""
-
-    enabled: bool = True
-    market: Market = "india"
-    strategy: str = "rs_breakout"
-    initial_capital: float = 1_000_000
-    slots: int = 5
-    stop_loss_pct: float | None = None
-    take_profit_pct: float | None = None
-    trailing_stop_pct: float | None = None
-    slippage_bps: float = 10
-    # Per-side transaction charges in bps (brokerage/STT/exchange/stamp), applied on top of slippage.
-    charges_bps: float = 0.0
-    tickers: str | None = None
-
-    @field_validator("strategy")
-    @classmethod
-    def strategy_not_empty(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("must not be empty")
-        return value
-
-    @field_validator("slots")
-    @classmethod
-    def positive_slots(cls, value: int) -> int:
-        if value <= 0:
-            raise ValueError("must be positive")
-        return value
-
-
-class PaperTradingConfig(BaseModel):
-    """Top-level paper trading configuration."""
-
-    portfolios: dict[str, PaperPortfolioConfig] = Field(default_factory=dict)
 
 
 class ResilienceConfig(BaseModel):
@@ -224,27 +175,9 @@ class ResilienceConfig(BaseModel):
     cooldown_seconds: float = Field(default=60.0, ge=0.0)
 
 
-class PaperConfig(BaseModel):
-    """Runtime controls for paper-trading entry decisions."""
-
-    engine: Literal["legacy", "execution_trade"] = "legacy"
-    regime_gate: bool = True
-    blocked_regimes: list[str] = Field(default_factory=lambda: ["bear"])
-
-    @field_validator("blocked_regimes")
-    @classmethod
-    def valid_regimes(cls, value: list[str]) -> list[str]:
-        allowed = {"bull", "pullback", "bear", "unknown"}
-        normalized = [item.strip().lower() for item in value]
-        if any(item not in allowed for item in normalized):
-            raise ValueError("blocked_regimes must contain valid trend regimes")
-        return normalized
-
-
 class BotConfig(BaseModel):
     timezone: str = "Asia/Kolkata"
     telegram: TelegramConfig
-    portfolio: list[PortfolioItem]
     rulesets: dict[str, Ruleset]
     technical_snapshot: TechnicalSnapshotConfig = Field(
         default_factory=TechnicalSnapshotConfig
@@ -253,16 +186,7 @@ class BotConfig(BaseModel):
         default_factory=ScheduledScreenerConfig
     )
     alerts: AlertsConfig = Field(default_factory=AlertsConfig)
-    paper: PaperConfig = Field(default_factory=PaperConfig)
-    paper_trading: PaperTradingConfig = Field(default_factory=PaperTradingConfig)
     resilience: ResilienceConfig = Field(default_factory=ResilienceConfig)
-
-    @field_validator("portfolio")
-    @classmethod
-    def portfolio_not_empty(cls, value: list[PortfolioItem]) -> list[PortfolioItem]:
-        if not value:
-            raise ValueError("portfolio must contain at least one item")
-        return value
 
 
 class EnvSettings(BaseSettings):
@@ -346,13 +270,9 @@ DEFAULT_SCHEDULED_SCREENER = ScheduledScreenerConfig(
 DEFAULT_ALERTS = AlertsConfig(
     enabled=True,
     interval_minutes=60,
-    near_high_pct=15.0,
-    near_stop_pct=3.0,
     volume_spike_multiple=2.0,
     volume_z_threshold=2.0,
 )
-
-DEFAULT_PAPER = PaperConfig()
 
 DEFAULT_RESILIENCE = ResilienceConfig()
 
@@ -380,34 +300,6 @@ DEFAULT_TECHNICAL_SNAPSHOT = TechnicalSnapshotConfig(
         SnapshotExpression(label="Above EMA50", expression="close > ema(close, 50)"),
     ]
 )
-
-
-def _fetch_portfolio_items() -> list[PortfolioItem]:
-    client = portfolio_store.connect()
-    if client is None:
-        raise RuntimeError(
-            "Turso is not configured. Set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN."
-        )
-    try:
-        rows = portfolio_store.fetch_portfolio(client)
-    finally:
-        client.close()
-    return [PortfolioItem.model_validate(row) for row in rows]
-
-
-def load_paper_trading_config(
-    yaml_path: Path = Path("config/paper_trading.yaml"),
-) -> PaperTradingConfig:
-    """Load paper trading portfolio definitions from YAML."""
-    if not yaml_path.exists():
-        return PaperTradingConfig()
-    raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
-    portfolios_raw = raw.get("portfolios") or {}
-    portfolios = {
-        name: PaperPortfolioConfig.model_validate(cfg)
-        for name, cfg in portfolios_raw.items()
-    }
-    return PaperTradingConfig(portfolios=portfolios)
 
 
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
@@ -455,8 +347,6 @@ def load_config(
 ) -> BotConfig:
     load_dotenv()
     settings = settings or load_settings()
-    portfolio = _fetch_portfolio_items()
-    paper_trading = load_paper_trading_config()
     overrides = _load_bot_yaml(yaml_path)
     return BotConfig(
         timezone=overrides.get("timezone") or DEFAULT_TIMEZONE,
@@ -464,7 +354,6 @@ def load_config(
             allowed_chat_ids=settings.chat_ids(),
             admin_chat_id=settings.telegram_admin_chat_id,
         ),
-        portfolio=portfolio,
         rulesets=_merge_rulesets(overrides.get("rulesets")),
         technical_snapshot=_merge_model(
             DEFAULT_TECHNICAL_SNAPSHOT, overrides.get("technical_snapshot")
@@ -473,8 +362,6 @@ def load_config(
             DEFAULT_SCHEDULED_SCREENER, overrides.get("scheduled_screener")
         ),
         alerts=_merge_model(DEFAULT_ALERTS, overrides.get("alerts")),
-        paper=_merge_model(DEFAULT_PAPER, overrides.get("paper")),
-        paper_trading=paper_trading,
         resilience=_merge_model(DEFAULT_RESILIENCE, overrides.get("resilience")),
     )
 

@@ -1,7 +1,7 @@
 ## Screener Bot
 
-Telegram polling bot for on-demand portfolio checks using the sibling
-`../screener` package.
+Telegram polling bot that sends screener digests and watchlist alerts, built on the sibling `../screener` package.
+It sends a message only when there is something new to read.
 
 ### Setup
 
@@ -10,11 +10,10 @@ uv sync
 cp .env.example .env
 ```
 
-Edit `.env` with `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_CHAT_IDS`, and the
-Turso credentials; holdings live in the Turso `bot_portfolio` table. To
-override the built-in defaults (screener commands, alert thresholds, schedule
-times, rulesets), copy `config/bot.yaml.example` to `config/bot.yaml` and edit
-it — the file is optional and any omitted key keeps its default.
+Edit `.env` with `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_CHAT_IDS`, and the Turso credentials.
+The watchlist lives in the Turso `bot_watchlist` table, with `~/.screener_bot/watchlist.json` as a fallback.
+To override the built-in defaults (screener commands, alert thresholds, schedule times, rulesets), copy `config/bot.yaml.example` to `config/bot.yaml` and edit it.
+The file is optional, and any omitted key keeps its default.
 
 Run locally:
 
@@ -24,91 +23,73 @@ uv run python -m screener_bot
 
 ### Commands
 
-- `/start`
-- `/help`
-- `/status` — bot status plus per-job health (last run, ⚠️ overdue flags)
-- `/run` — run screener changes now (`/run india ema` for one screener)
-- `/run_all` — run all screeners and show the full lists
-- `/check_portfolio` — check every configured holding
-- `/stock SYMBOL [us|india]` — detailed technicals plus a candlestick chart
-  (EMA 20/50/200 overlay + volume)
-- `/chart SYMBOL [1m|3m|6m|1y] [us|india]` — price chart with EMA overlays
-- `/conviction SYMBOL [us|india]` — composite conviction card
-- `/seasonality SYMBOL [us|india]` — monthly seasonality stats
-- `/uvol SYMBOL [us|india]` — unusual-volume reading (RVOL / z-score)
-- `/size SYMBOL STOP [risk=1] [capital=1000000]` — position sizing
-- `/add SYMBOL AVG_PRICE [us|india] [sl=STOP]` — add or update a holding
-- `/remove SYMBOL` / `/setstop SYMBOL STOP` — manage holdings
-- `/watch SYMBOL [us|india]` / `/unwatch SYMBOL` / `/watchlist` — watchlist
-  (watched symbols also get hourly change alerts)
-- `/alerts` — run a change check now
-- `/paper_status`, `/paper_portfolios`, `/paper_trades`, `/paper_metrics`,
-  `/paper_enable`, `/paper_disable`, `/paper_reset` — paper-trading book
-  (`/paper_metrics` includes a benchmark comparison and equity-curve chart)
+- `/start`, `/help`
+- `/status` - bot status plus per-job health (last run, failed and overdue flags)
+- `/run` - run the screeners now and show new symbols (`/run india ema` for one screener)
+- `/run_all` - run all screeners and show the full lists
+- `/watch SYMBOL [us|india]`, `/unwatch SYMBOL`, `/watchlist` - manage the watchlist
+- `/stock SYMBOL [us|india]` - detailed technicals plus a candlestick chart
+- `/chart SYMBOL [1m|3m|6m|1y] [us|india]` - price chart with EMA overlays
+- `/conviction SYMBOL [us|india]` - composite conviction card
+- `/seasonality SYMBOL [us|india]` - monthly seasonality stats
+- `/uvol SYMBOL [us|india]` - unusual-volume reading (RVOL and z-score)
+- `/size SYMBOL STOP [risk=1] [capital=1000000]` - position sizing
 
-Reports also carry inline buttons: screener deltas offer [Watch],
-[Conviction] and [Paper buy] on added symbols; alerts offer [Chart]/[Detail]
-and [Raise stop] when a paper position is open.
+Screener digests carry Watch and Conviction buttons for new symbols.
+Watchlist alerts carry Chart and Detail buttons.
 
-Only chat IDs listed in `telegram.allowed_chat_ids` can use the bot.
+Only chat IDs listed in `TELEGRAM_ALLOWED_CHAT_IDS` can use the bot.
 
-### Paper engine cutover
+### Screener digest
 
-The bot defaults to its legacy paper engine. To use the durable, risk-gated
-`execution-trade` engine, set the feature flag in `config/bot.yaml`:
+The screeners run at 16:00 and 02:30 (bot timezone, default `Asia/Kolkata`).
+Each run is compared with the previous run, and the digest lists only screens with new symbols.
+Failed screens go on one line at the end; the failure detail goes to the logs.
+A screen that returns zero rows is not a failure: it keeps its previous list and is not shown.
+A scheduled run with no new symbols and no failures sends nothing.
+A manual `/run` always replies.
 
-```yaml
-paper:
-  engine: execution_trade
+```
+Screener - 27 Oct 16:00
+
+India GARP - 3 new
+TATAELXSI, KPITTECH, PERSISTENT
+
+Failed: US GARP (timeout)
 ```
 
-Flip `paper.engine` only while the bot is stopped, not during a live deploy
-overlap: the migration snapshot must not race the legacy engine's scheduled
-jobs still writing the source tables.
+### Watchlist alerts
 
-On the first startup with that flag, the bot copies each configured legacy
-portfolio, open position, pending order, enabled state, cash balance, and
-closed-trade history into execution-trade's account-scoped tables. The marker
-and copied state live in the same Turso database, so an interrupted migration
-is cleaned up and retried; an already completed migration is not applied
-twice. Existing execution-trade state without a migration marker is never
-overwritten.
+The bot checks the watchlist on an interval (default hourly).
+Each symbol is checked only while its own market is open:
+India 09:15-15:30 IST and US 09:30-16:00 New York time, Monday to Friday.
+Exchange holidays are not modelled.
+It sends a message only when one of these turned on since the last check:
 
-Legacy open positions may contain fractional shares while execution-trade
-places whole-share orders. Migration floors only open quantities and refunds
-the removed fraction at the slipped entry cost. Historical closed trades keep
-their fractional quantities. The four legacy tables are never modified.
-
-To roll back, stop the bot, change `paper.engine` to `legacy`, and restart. The
-legacy engine resumes from its untouched pre-cutover rows. Trades made after
-cutover are intentionally not mirrored back, so compare both engines during a
-paper-only observation window before treating the new state as authoritative.
-
-### Alerts
-
-The bot runs a change-based check on every holding on a recurring interval
-(default hourly) and only messages you when something changed since the last
-check:
-
-- entry/exit ruleset signal flips,
+- the ruleset entry signal,
 - a new 52-week high or low,
-- price moving within `near_high_pct`% of the 52-week high,
-- a volume spike: RVOL above `volume_spike_multiple`× the 20-day average, or
-  a 90-day volume z-score above `volume_z_threshold`.
+- a volume spike: RVOL at or above `volume_spike_multiple` times the 20-day average, or a 90-day volume z-score at or above `volume_z_threshold`.
 
-The first run records a silent baseline, and data gaps never produce spurious
-alerts. State is persisted to the Turso `bot_state` table when Turso is
-configured (so it survives redeploys), with `~/.screener_bot/alert_state.json`
-as a local fallback/mirror. Configure it under `alerts:` in `config/bot.yaml`:
+Each symbol gets one aligned line, and entry signals and 52-week events come first:
+
+```
+Watchlist - 27 Oct 14:00
+ROLEXRINGS  Rs 1,480.00 (+4.1%)  entry signal
+NVDA        $182.10 (+1.2%)      volume 2.4x avg
+```
+
+The first run records a silent baseline, and data gaps never produce spurious alerts.
+State is persisted to the Turso `bot_state` table when Turso is configured, so it survives redeploys.
+`~/.screener_bot/watchlist_alert_state.json` is the local fallback and mirror.
+Configure it under `alerts:` in `config/bot.yaml`:
 
 ```yaml
 alerts:
   enabled: true
   interval_minutes: 60
-  near_high_pct: 15
   volume_spike_multiple: 2.0
   volume_z_threshold: 2.0
-  # chat_ids: []   # defaults to telegram.allowed_chat_ids
+  # chat_ids: []   # defaults to TELEGRAM_ALLOWED_CHAT_IDS
 ```
 
 ### Deployment

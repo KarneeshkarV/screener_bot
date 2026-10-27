@@ -116,7 +116,7 @@ def test_close_failure_is_swallowed(monkeypatch) -> None:
     assert state_store.load("k") == "v"
 
 
-def test_connect_delegates_to_portfolio_store(monkeypatch) -> None:
+def test_connect_delegates_to_turso(monkeypatch) -> None:
     sentinel = object()
-    monkeypatch.setattr(state_store.portfolio_store, "connect", lambda: sentinel)
+    monkeypatch.setattr(state_store.turso, "connect", lambda: sentinel)
     assert state_store.connect() is sentinel

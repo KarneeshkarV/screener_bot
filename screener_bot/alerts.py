@@ -9,26 +9,23 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from . import state_store
-from .config import BotConfig, PortfolioItem
+from .config import BotConfig, WatchItem
 from .technical import TechnicalService, TechnicalStatus
 
 logger = logging.getLogger(__name__)
 
-STATE_KEY = "alert_state"
 WATCHLIST_STATE_KEY = "watchlist_alert_state"
 
-# Attention banners prepended to the report when a stop-loss event fires, so a
-# breach is impossible to miss while scrolling. Hit (breached) outranks near.
-_BANNER_WIDTH = 12
-_STOP_HIT_BANNER = "🚨" * _BANNER_WIDTH
-_STOP_NEAR_BANNER = "⚠️" * _BANNER_WIDTH
+# Event order in a line and symbol order in the report: the most actionable
+# events come first.
+_EVENT_ORDER = ("entry", "at_high", "at_low", "vol_spike")
 
 
 class AlertService:
-    """Detect notable per-holding changes and report only what changed.
+    """Detect notable watchlist changes and report only what changed.
 
-    Each run computes a small set of boolean conditions per holding and diffs
-    them against the previous run persisted on disk. A holding seen for the
+    Each run computes a small set of boolean conditions per symbol and diffs
+    them against the previous run persisted on disk. A symbol seen for the
     first time is recorded as a silent baseline so the first run never spams.
     """
 
@@ -36,69 +33,46 @@ class AlertService:
         self,
         config: BotConfig,
         technical_service: TechnicalService | None = None,
-        state_path: Path | str | None = None,
         watchlist_state_path: Path | str | None = None,
     ) -> None:
         self.config = config
         self.technical_service = technical_service or TechnicalService(config)
-        self.state_path = (
-            Path(state_path)
-            if state_path is not None
-            else Path.home() / ".screener_bot" / "alert_state.json"
-        )
         self.watchlist_state_path = (
             Path(watchlist_state_path)
             if watchlist_state_path is not None
             else Path.home() / ".screener_bot" / "watchlist_alert_state.json"
         )
-        # (symbol, market) pairs that produced a section on the most recent
-        # evaluate/evaluate_watchlist call, used to build inline action buttons.
+        # (symbol, market) pairs that produced a line on the most recent
+        # evaluate_watchlist call, used to build inline action buttons.
         self.last_changed: list[tuple[str, str]] = []
 
     def chat_ids(self) -> list[int]:
         return self.config.alerts.chat_ids or self.config.telegram.allowed_chat_ids
 
-    def evaluate(self) -> str | None:
-        """Run a check and return a report of changes, or None if nothing changed."""
-        statuses = self.technical_service.check_portfolio()
-        return self._evaluate(
-            statuses, STATE_KEY, self.state_path, "🔔 Alerts", watchlist=False
-        )
+    def evaluate_watchlist(
+        self, items: list[WatchItem], open_markets: set[str] | None = None
+    ) -> str | None:
+        """Return a report of new entry, 52-week and volume events, or None.
 
-    def evaluate_watchlist(self, items: list[PortfolioItem]) -> str | None:
-        """Diff a lightweight alert subset for watchlist symbols.
-
-        Uses its own baseline (a separate state key/file) so it never pollutes
-        the portfolio alert state, and only reports entry signals, 52-week
-        high/low moves and volume spikes (no exit/stop alerts).
+        With ``open_markets`` only items in those markets are checked; the
+        others keep their baseline until their market opens.
         """
-        if not items:
+        live = [i for i in items if open_markets is None or i.market in open_markets]
+        if not live:
             self.last_changed = []
             return None
-        statuses = self.technical_service.check_items(items)
-        return self._evaluate(
-            statuses,
-            WATCHLIST_STATE_KEY,
-            self.watchlist_state_path,
-            "🔔 Watchlist",
-            watchlist=True,
-        )
+        held = {i.symbol for i in items if i not in live}
+        statuses = self.technical_service.check_items(live)
+        return self._evaluate(statuses, held)
 
-    def _evaluate(
-        self,
-        statuses: list[TechnicalStatus],
-        state_key: str,
-        state_path: Path,
-        title: str,
-        *,
-        watchlist: bool,
-    ) -> str | None:
+    def _evaluate(self, statuses: list[TechnicalStatus], held: set[str]) -> str | None:
+        state_key = WATCHLIST_STATE_KEY
+        state_path = self.watchlist_state_path
         prev = self._load_state(state_key, state_path)
-        new_state: dict[str, dict] = {}
-        sections: list[str] = []
-        changed: list[tuple[str, str]] = []
-        stop_hit = False
-        stop_near = False
+        new_state: dict[str, dict] = {
+            symbol: prev[symbol] for symbol in held if symbol in prev
+        }
+        rows: list[tuple[int, TechnicalStatus, list[str]]] = []
 
         for status in statuses:
             symbol = status.item.symbol
@@ -112,47 +86,34 @@ class AlertService:
             new_state[symbol] = cur
             old = prev.get(symbol)
             if old is None:
-                continue  # silent baseline for a newly seen holding
+                continue  # silent baseline for a newly seen symbol
 
-            lines = self._diff(status, old, cur, watchlist=watchlist)
-            if lines:
-                sections.append(self._format_holding(status, lines))
-                changed.append((status.item.symbol, status.item.market))
-            if not watchlist:
-                if cur["at_stop"] and not old.get("at_stop"):
-                    stop_hit = True
-                elif cur["near_stop"] and not old.get("near_stop"):
-                    stop_near = True
+            fired = self._fired(cur, old)
+            if fired:
+                rank = _EVENT_ORDER.index(fired[0])
+                rows.append((rank, status, [self._describe(status, e) for e in fired]))
 
         self._save_state(new_state, state_key, state_path)
-        self.last_changed = changed
+        rows.sort(key=lambda row: row[0])
+        self.last_changed = [(s.item.symbol, s.item.market) for _, s, _ in rows]
 
-        if not sections:
+        if not rows:
             return None
-        timestamp = datetime.now(ZoneInfo(self.config.timezone)).strftime(
-            "%Y-%m-%d %H:%M"
+        timestamp = datetime.now(ZoneInfo(self.config.timezone)).strftime("%d %b %H:%M")
+        return "\n".join(
+            [
+                f"<b>Watchlist - {escape(timestamp)}</b>",
+                "<pre>" + _format_rows([(s, e) for _, s, e in rows]) + "</pre>",
+            ]
         )
-        header: list[str] = []
-        if stop_hit:
-            header += [_STOP_HIT_BANNER, ""]
-        elif stop_near:
-            header += [_STOP_NEAR_BANNER, ""]
-        header.append(f"<b>{title}</b> <i>{escape(timestamp)}</i>")
-        return "\n".join([*header, "", *sections])
 
     def _compute_flags(self, status: TechnicalStatus) -> dict:
         alerts = self.config.alerts
         close = status.close
         high = status.high_52w
         low = status.low_52w
-        near_threshold = (
-            high * (1 - alerts.near_high_pct / 100) if high is not None else None
-        )
         at_high = bool(high is not None and close is not None and close >= high * 0.999)
         at_low = bool(low is not None and close is not None and close <= low * 1.001)
-        near_high = bool(
-            near_threshold is not None and close is not None and close >= near_threshold
-        )
         # Volume spike comes from the unusual-volume detector's statistics
         # (90-day z-score and 20-day RVOL over prior-bar averages) rather than
         # a naive `volume > multiple * average` read on the spike day itself.
@@ -168,109 +129,41 @@ class AlertService:
                 and status.volume_rvol >= alerts.volume_spike_multiple
             )
         )
-        stop = status.item.stop_loss
-        at_stop = bool(stop is not None and close is not None and close <= stop)
-        near_stop = bool(
-            stop is not None
-            and close is not None
-            and not at_stop
-            and close <= stop * (1 + alerts.near_stop_pct / 100)
-        )
         return {
             "entry": status.entry.matched,
-            "exit": status.exit.matched,
             "at_high": at_high,
             "at_low": at_low,
-            "near_high": near_high,
             "vol_spike": vol_spike,
-            "near_stop": near_stop,
-            "at_stop": at_stop,
         }
 
-    def _diff(
-        self,
-        status: TechnicalStatus,
-        old: dict,
-        cur: dict,
-        *,
-        watchlist: bool = False,
-    ) -> list[str]:
-        lines: list[str] = []
+    @staticmethod
+    def _fired(cur: dict, old: dict) -> list[str]:
+        """Events that turned on since the last run, most actionable first.
 
-        # Watchlist symbols get a lightweight subset (entry signal + 52-week
-        # high/low + volume spike); exit signals and stop-loss alerts are
-        # portfolio-only.
-        if not watchlist and (
-            cur["exit"] is not None
-            and old.get("exit") is not None
-            and cur["exit"] != old.get("exit")
-        ):
-            lines.append(
-                "⚠️ Exit signal triggered" if cur["exit"] else "Exit signal cleared"
-            )
-        if (
-            cur["entry"] is not None
-            and old.get("entry") is not None
-            and cur["entry"] != old.get("entry")
-        ):
-            lines.append(
-                "🟢 Entry signal triggered" if cur["entry"] else "Entry signal cleared"
-            )
-
-        cur_symbol = self._currency(status)
-        stop = status.item.stop_loss
-        if not watchlist and cur["at_stop"] and not old.get("at_stop"):
-            lines.append(f"🛑 Stop-loss hit ({cur_symbol}{stop:.2f})")
-        elif not watchlist and cur["near_stop"] and not old.get("near_stop"):
-            gap = (status.close - stop) / stop * 100 if stop else 0.0
-            lines.append(
-                f"⚠️ Approaching stop-loss {cur_symbol}{stop:.2f} (+{gap:.1f}% above)"
-            )
-
-        if cur["at_high"] and not old.get("at_high"):
-            high = status.high_52w or 0.0
-            lines.append(f"🚀 New 52-week high ({cur_symbol}{high:.2f})")
-        elif cur["near_high"] and not old.get("near_high"):
-            pct = self.config.alerts.near_high_pct
-            extra = ""
-            if status.high_52w and status.close is not None:
-                gap = (status.high_52w - status.close) / status.high_52w * 100
-                extra = f" (−{gap:.1f}% away)"
-            lines.append(f"📈 Within {pct:g}% of 52-week high{extra}")
-
-        if cur["at_low"] and not old.get("at_low"):
-            low = status.low_52w or 0.0
-            lines.append(f"🔻 New 52-week low ({cur_symbol}{low:.2f})")
-
-        if cur["vol_spike"] and not old.get("vol_spike"):
-            z = status.volume_z
-            if status.volume_rvol is not None:
-                detail = f"{status.volume_rvol:.1f}× 20d avg"
-            elif status.avg_volume_20 and status.last_volume is not None:
-                detail = f"{status.last_volume / status.avg_volume_20:.1f}× 20d avg"
-            else:
-                detail = "elevated"
-            z_note = f" (z {z:.1f})" if z is not None else ""
-            lines.append(f"🔊 Volume spike: {detail}{z_note}")
-
-        return lines
-
-    def _format_holding(self, status: TechnicalStatus, lines: list[str]) -> str:
-        item = status.item
-        flag = "🇮🇳" if item.market == "india" else "🇺🇸"
-        symbol = item.symbol.split(":")[-1]
-        cur = self._currency(status)
-        daily = (
-            f" ({status.daily_change_pct:+.2f}%)"
-            if status.daily_change_pct is not None
-            else ""
-        )
-        head = f"{flag} <b>{escape(symbol)}</b> {cur}{status.close:.2f}{daily}"
-        return "\n".join([head, *(f"  {line}" for line in lines)])
+        Only a False -> True move fires; a cleared condition is not news.
+        An unknown entry state (None) on either side never fires.
+        """
+        fired: list[str] = []
+        if cur["entry"] is True and old.get("entry") is False:
+            fired.append("entry")
+        for key in ("at_high", "at_low", "vol_spike"):
+            if cur[key] and not old.get(key):
+                fired.append(key)
+        return fired
 
     @staticmethod
-    def _currency(status: TechnicalStatus) -> str:
-        return "₹" if status.item.market == "india" else "$"
+    def _describe(status: TechnicalStatus, event: str) -> str:
+        if event == "entry":
+            return "entry signal"
+        if event == "at_high":
+            return "new 52w high"
+        if event == "at_low":
+            return "new 52w low"
+        if status.volume_rvol is not None:
+            return f"volume {status.volume_rvol:.1f}x avg"
+        if status.avg_volume_20 and status.last_volume is not None:
+            return f"volume {status.last_volume / status.avg_volume_20:.1f}x avg"
+        return "volume spike"
 
     def _load_state(self, state_key: str, state_path: Path) -> dict[str, dict]:
         # Prefer Turso; fall back to the local file when it is unconfigured,
@@ -323,3 +216,25 @@ class AlertService:
             os.replace(tmp_path, state_path)
         except OSError as exc:
             logger.warning("could not persist alert state to %s: %s", state_path, exc)
+
+
+def _price(status: TechnicalStatus) -> str:
+    cur = "Rs " if status.item.market == "india" else "$"
+    daily = ""
+    if status.daily_change_pct is not None:
+        # Adding 0.0 turns a rounded "-0.0" into "+0.0".
+        daily = f" ({round(status.daily_change_pct, 1) + 0.0:+.1f}%)"
+    return f"{cur}{status.close:,.2f}{daily}"
+
+
+def _format_rows(rows: list[tuple[TechnicalStatus, list[str]]]) -> str:
+    """One aligned line per symbol: name, price and change, then events."""
+    names = [status.item.symbol.split(":")[-1] for status, _ in rows]
+    prices = [_price(status) for status, _ in rows]
+    name_width = max(len(name) for name in names)
+    price_width = max(len(price) for price in prices)
+    return "\n".join(
+        f"{escape(name.ljust(name_width))}  {escape(price.ljust(price_width))}  "
+        f"{escape(', '.join(events))}"
+        for name, price, (_, events) in zip(names, prices, rows, strict=True)
+    )

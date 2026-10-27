@@ -12,7 +12,7 @@ from screener.backtester.pine import evaluate, parse
 from screener.resilience import CircuitBreakerConfig, RetryConfig
 from screener.unusual_volume.detector import detect_ticker
 
-from .config import BotConfig, PortfolioItem, RuleGroup
+from .config import BotConfig, WatchItem, RuleGroup
 from .pricecache import CachedPriceFetcher, ResilientPriceFetcher
 
 
@@ -53,7 +53,7 @@ class DetailStatus:
 
 @dataclass
 class TechnicalStatus:
-    item: PortfolioItem
+    item: WatchItem
     ticker: str
     close: float | None = None
     daily_change_pct: float | None = None
@@ -81,7 +81,7 @@ def _volume_metrics(
     """
     try:
         event = detect_ticker(ticker, bars, date.today(), min_rvol=0.0, min_z=-1e9)
-    except Exception:  # detector failure must never sink a portfolio check
+    except Exception:  # detector failure must never sink a watchlist check
         return None, None
     if event is None:
         return None, None
@@ -167,15 +167,8 @@ class TechnicalService:
         self.config = config
         self.price_fetcher = price_fetcher or _default_price_fetcher(config)
 
-    def check_portfolio(self) -> list[TechnicalStatus]:
-        return self.check_items(self.config.portfolio)
-
-    def check_items(self, items: list[PortfolioItem]) -> list[TechnicalStatus]:
-        """Evaluate technicals and rulesets for an arbitrary list of holdings.
-
-        Shares the price cache with the portfolio check so watchlist symbols do
-        not double-fetch when they overlap the hourly alert run.
-        """
+    def check_items(self, items: list[WatchItem]) -> list[TechnicalStatus]:
+        """Evaluate technicals and rulesets for a list of watched symbols."""
         end = date.today() + timedelta(days=1)
         start = end - timedelta(days=370)
         tickers = [tv_to_yf(item.symbol, item.market) for item in items]

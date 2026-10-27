@@ -1,1 +1,1 @@
-"""Telegram bot for on-demand portfolio checks."""
+"""Telegram bot for screener digests and watchlist alerts."""
